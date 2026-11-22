@@ -1,5 +1,5 @@
 import sys,os,tempfile,time,json,random,re,subprocess,shutil
-sys.path.insert(0,"/home/claude/repo/Organizer/src")
+sys.path.insert(0,os.environ.get("SRC","/home/claude/pkg/Organizer_2.8.1/1_Project"))
 import app_backend as ab, organizer
 from pathlib import Path
 R=[]
@@ -62,7 +62,7 @@ for seed in range(10):
 # E: separate processes, separate users (5)
 CODE='''
 import sys,os,time,tempfile
-sys.path.insert(0,"/home/claude/repo/Organizer/src")
+sys.path.insert(0,os.environ.get("SRC","/home/claude/pkg/Organizer_2.8.1/1_Project"))
 import app_backend as ab
 from pathlib import Path
 b=ab.Backend(os.environ["ORGANIZER_HOME"]); p=Path(sys.argv[1]); b.apply_preset(sys.argv[2])

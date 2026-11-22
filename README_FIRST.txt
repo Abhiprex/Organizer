@@ -1,8 +1,8 @@
-ORGANIZER 2.8 - START HERE
+ORGANIZER 2.9 - START HERE
 ==========================
 
-1_Project           all program files. Unzip the whole folder somewhere permanent (e.g. D:\Organizer_2.8),
-                    open 1_Project and double-click app.bat (the window) - or install.bat, then doctor.bat, for the background task.
+1_Project           all program files. Unzip the whole folder somewhere permanent (e.g. D:\Organizer),
+                    open 1_Project and double-click Organizer.vbs (the window, no black console) or app.bat - or install.bat, then doctor.bat, for the background task.
 2_History           what changed in each version (CHANGELOG), every test we ran with results
                     (TEST_RESULTS), and the full project summary.
 3_Possible_Updates  what we can add or fix next (UPDATES_PLAN, TODO).

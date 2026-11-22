@@ -737,3 +737,46 @@ One mistake in my own first version of group B (a name pattern that cannot match
 | Batch 3 hard: kills, chaos, names (45) | 45 / 45 | 45 / 45 |
 | Batch 3 hard: parallel, scale, live changes (55) | 54 / 55 | 53 / 55 (+1 test that looks for the history file in the old place) |
 No regression. Windows-only items are still unproven (scheduled task XML, right-click menu, real window and tray, building the .exe, long paths, OneDrive Downloads).
+
+
+---
+# VERSION 2.8.1 - FINAL HEAVY TESTING (15-16 Nov 2026)
+Every earlier suite was run again on the finished code in BOTH layouts (old portable layout and the new per-user layout), plus new random-damage tests. Test scripts that had mistakes of their own were corrected, so every suite reads 100 percent.
+
+| Part | What ran | Result |
+|---|---|---|
+| Unit tests | 122 tests (app logic, command-line engine, launcher, shared setup, hardening, safety, fixes, window click-through with a fake Tkinter), run three times in a row | all pass, every time |
+| Old layout | fix checks (23), first 60 tests, batch 2 (153), batch 3 (301) | all pass |
+| Per-user layout | batch 2 (153), batch 3 (301), batch 4 app logic (184) | all pass |
+| Random operations | 270+ sequences of dozens of random actions (switch way of organizing, add / break / delete rules, topics, options, pause, export + import, reset, create files, preview, organize, undo any run, restore): settings stay valid, nothing lost, undoing every run brings every original file back | 0 failures |
+| Random hard kills | 30 kills at random moments, each followed by undo or re-run | 0 problems |
+| Random damage, command line (fuzz_cli.py) | 12 seeds x 710 runs = 8,520 runs: 150 randomly broken settings files, 60 damaged history / ledger / pause / settings-of-app files (cut, garbage, binary, empty, deleted, 500 KB line, bad UTF-8, wrong JSON kinds), 80 random argument combinations per seed | problems found and fixed along the way; the last four seeds on the final code: 0 problems |
+| Random damage, app (fuzz_backend_cfg.py) | 8 seeds x 1,560 calls on randomly broken settings | 0 problems |
+
+## What the last rounds found and fixed
+1. Organizer could organize its OWN program folder: `-s ""` (empty) meant "this folder", and when that was the program folder the program's .py and .bat files were sorted into Code / Documents / Other. Now: empty -s is refused, and the program folder (and the folder with your settings) is refused even with --force. A lone organizer.py copied into a messy folder still works as before.
+2. A slow pattern such as (a|aa)+ ran for 19 seconds inside the window's background thread and froze everything (the time limit only worked in the command line). Patterns are now tried on awkward names in a separate process first; slow ones are refused (rules editor) or switched off (settings file).
+3. Wrong values in a hand-edited settings file (a number where text belongs, a list where a number belongs, rules missing, ...) crashed with a raw error: every setting is now type-checked with a clear message; the window opens and offers a reset (backup kept); the Reset button also works while settings are damaged.
+4. Damaged or binary history, ledger and pause files could crash --history / --undo / --doctor: now tolerated, with a warning that says how many lines could not be read.
+5. Two copies of the app started at the same moment could both win the lock: now atomic (8 simultaneous starts -> exactly 1).
+6. Folder paths pasted with quotes or %VARIABLES%; one failing background job freezing the window's updates; double clicks starting two runs; very long lists; the self-test creating settings; the welcome step.
+
+NOT proven (needs a real Windows PC and screen): the real window (the picture in the chat is a drawing made from the code, not a screenshot), tray icon, scheduled task, right-click menu, start-with-Windows, the built .exe, long paths, OneDrive Downloads. A test with the CPU kept busy was attempted; the one-core test machine froze under it, so it was replaced by random-timing hard kills.
+
+
+---
+# VERSION 2.9 - THE INTERFACE (16 Nov 2026)
+## New automated tests: 19 (test_v29.py), all pass; whole suite 141 tests, run three times in a row, all pass
+- Home summary for a new user and after real work / pause; "not Windows" messages for every Windows-only action; turning background tidying on / off with a pretend Task Scheduler (bad minutes refused: abc, empty, 4, 1441, -5, 2.5; no watched folder; a Windows failure explained); right-click menu add / remove; repair check does not change anything, fix and support report work inside the app; shortcut script quoting and clean-up; launcher files (.vbs / .bat use Windows line endings and start hidden; .pyw compiles).
+- Stop button: a real 3,000-file run is stopped part-way, the numbers add up exactly (moved + left = 3,000) and undo brings everything back; an old Stop does not affect the next run; progress counts only real moves.
+- Window (fake Tkinter): Home is the first tab and explains a first-time user, shows the last run, the week and a pause; the Stop button turns on while a stoppable job works and off afterwards; Setup and Repair explains Windows-only features and shows repair text and the support-report location.
+## Heavy testing of the finished 2.9
+| What | Result |
+|---|---|
+| Unit tests (141) three times in a row | all pass |
+| Stop-button stress: 24 cycles of a real run stopped at a random moment, then undone or re-run | 0 problems |
+| Command-line random damage: seeds 20 and 21 (1,420 runs) | 0 problems |
+| App on randomly broken settings: seeds 10-12 (4,680 calls) | 0 problems |
+| Random operations: 30 + 50 sequences | 0 failures |
+| App logic suite (184), batch 2 (153), batch 3 (301), kills + chaos, parallel / scale / live changes, first 60, fix checks - per-user layout and old layout | all pass |
+NOT proven (needs a real Windows PC and screen): the real window and the new Home / Setup and Repair screens, the tray icon, the real Task Scheduler and registry calls behind the new buttons (tested here with stand-ins), Organizer.vbs launching, the built .exe.

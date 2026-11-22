@@ -31,11 +31,11 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue((self.home / "selftest.txt").exists())
         self.assertIn(rc, (0, 1))                                  # 1 only if Tkinter / a screen is missing here
 
-    def test_selftest_twice_changes_nothing(self):
+    def test_selftest_does_not_create_or_change_your_settings(self):
         self.launch("--selftest")
-        before = (self.home / "organizer_config.json").read_bytes()
+        self.assertFalse((self.home / "organizer_config.json").exists())
         self.launch("--selftest")
-        self.assertEqual((self.home / "organizer_config.json").read_bytes(), before)
+        self.assertFalse((self.home / "organizer_config.json").exists())
 
     def test_a_crash_leaves_a_report_file_instead_of_vanishing(self):
         rc, out = self.launch(ORGANIZER_APP_TEST_CRASH="1")
@@ -61,6 +61,24 @@ class LauncherTests(unittest.TestCase):
         rc, out = self.launch(ORGANIZER_APP_NO_GUI="1")
         self.assertEqual(rc, 0)
         self.assertTrue(any(line.strip() == "ready" for line in out.splitlines()))
+
+    def test_eight_simultaneous_starts_give_exactly_one_running_copy(self):
+        env = {**os.environ, "ORGANIZER_HOME": str(self.home), "ORGANIZER_APP_NO_DIALOG": "1",
+               "ORGANIZER_APP_NO_GUI": "1", "ORGANIZER_APP_NO_GUI_HOLD": "2"}
+        procs = [subprocess.Popen([sys.executable, str(SRC / "organizer_app.py")], cwd=self.work, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(8)]
+        outs = [p.communicate(timeout=60) for p in procs]
+        started = sum(1 for o in outs if o[0].decode().strip() == "ready")
+        self.assertEqual(started, 1, [o[0] + o[1] for o in outs])
+
+    def test_copies_started_at_the_same_moment_cannot_both_win(self):
+        env = {**os.environ, "ORGANIZER_HOME": str(self.home), "ORGANIZER_APP_NO_DIALOG": "1",
+               "ORGANIZER_APP_NO_GUI": "1", "ORGANIZER_APP_NO_GUI_HOLD": "2"}
+        procs = [subprocess.Popen([sys.executable, str(SRC / "organizer_app.py")], cwd=self.work, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(6)]
+        outs = [p.communicate(timeout=60) for p in procs]
+        started = sum(1 for o in outs if o[0].decode().strip() == "ready")
+        self.assertEqual(started, 1, [o[0] + o[1] for o in outs])
 
     def test_lock_is_released_when_the_app_ends(self):
         self.launch(ORGANIZER_APP_NO_GUI="1")

@@ -1,5 +1,5 @@
 """
-Organizer 2.8 - organizer_app.py: starts the desktop app (double-click app.bat).
+Organizer 2.9 - organizer_app.py: starts the desktop app (double-click app.bat).
 
   python organizer_app.py            open the window
   python organizer_app.py --tray     start hidden in the tray (when pystray + pillow are installed)
@@ -10,6 +10,7 @@ If the window cannot start, you get a clear message and a file with the details 
 silently disappears: <your data folder>/startup_error.txt
 """
 import atexit
+import time
 import os
 import sys
 import traceback
@@ -17,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-TITLE = "Organizer 2.8"
+TITLE = "Organizer 2.9"
 
 
 def message_box(text):
@@ -77,9 +78,9 @@ def selftest():
         bad(f"the engine could not start: {exc}", "run repair.bat, or copy organizer.py again from the download")
     try:
         import app_backend
-        presets = app_backend.Backend().list_presets()
-        (good if len(presets) >= 7 else lambda t: bad(t, "copy the presets folder again from the download"))(
-            f"{len(presets)} ways of organizing found")
+        count = len(list(app_backend.PRESET_DIR.glob("*.json")))          # read-only: nothing is created
+        (good if count >= 7 else lambda t: bad(t, "copy the presets folder again from the download"))(
+            f"{count} ways of organizing found")
     except Exception as exc:
         bad(f"the app logic could not start: {exc}", "run repair.bat")
     try:
@@ -97,34 +98,50 @@ def selftest():
         good("tray icon packages are installed")
     except Exception:
         note("tray icon packages are not installed (optional): run  pip install pystray pillow")
-    try:
-        import organizer
-        task = organizer.scheduled_task_info() if hasattr(organizer, "scheduled_task_info") else None
-        if sys.platform.startswith("win"):
-            note("background task: run doctor.bat to check it")
-    except Exception:
-        pass
+    if sys.platform.startswith("win"):
+        note("background task: run doctor.bat to check it")
     lines += ["", "Everything looks fine." if ok else "Something needs attention (see [!!] above).",
               "Questions? Send this report."]
     return "\n".join(lines), ok
 
 
 def single_instance():
-    """True if this is the only copy. A leftover lock from a crash does not count."""
+    """True if this is the only copy. The lock file is created in one atomic step, so two copies started at the
+    same moment (login + double-click) cannot both win. A leftover lock from a crash does not count."""
     import organizer
     lock = organizer.data_dir() / "app.lock"
-    try:
-        other = int(lock.read_text().strip())
-        if other != os.getpid() and organizer._pid_alive(other):
-            return False
-    except (OSError, ValueError):
-        pass
+    me = os.getpid()
     try:
         lock.parent.mkdir(parents=True, exist_ok=True)
-        lock.write_text(str(os.getpid()))
-        atexit.register(lambda: lock.unlink() if lock.exists() and lock.read_text().strip() == str(os.getpid()) else None)
     except OSError:
-        pass
+        return True
+    for _attempt in range(4):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                text = lock.read_text().strip()
+                other = int(text) if text else None
+                age = time.time() - lock.stat().st_mtime
+            except (OSError, ValueError):
+                other, age = None, 999
+            if other is None and age < 5:              # the other copy is writing its number right now
+                return False
+            if other is not None and other != me and organizer._pid_alive(other):
+                return False
+            try:
+                lock.unlink()                          # stale: left behind by a crash
+            except OSError:
+                pass
+            continue
+        except OSError:
+            return True                                # cannot lock here: carry on rather than refuse to start
+        try:
+            os.write(fd, str(me).encode())
+        finally:
+            os.close(fd)
+        atexit.register(lambda: lock.unlink() if lock.exists() and lock.read_text().strip() == str(me) else None)
+        return True
     return True
 
 
@@ -169,7 +186,8 @@ def main(argv=None):
         if os.environ.get("ORGANIZER_APP_TEST_CRASH"):          # test hooks: no window, no Tkinter needed
             raise RuntimeError("test crash")
         if os.environ.get("ORGANIZER_APP_NO_GUI"):
-            print("ready")
+            print("ready", flush=True)
+            time.sleep(float(os.environ.get("ORGANIZER_APP_NO_GUI_HOLD", "0")))     # test hook: stay alive a moment
             return 0
         try:
             import tkinter  # noqa: F401

@@ -1,5 +1,5 @@
 """
-Organizer 2.8 - app_backend.py: everything the desktop app does, without any windows.
+Organizer 2.9 - app_backend.py: everything the desktop app does, without any windows.
 
 The window (organizer_app.py) only shows and collects things; the work happens here, so it can be tested
 without a screen. Each Windows user gets a private data folder (settings + undo history), so several people
@@ -14,6 +14,7 @@ import logging.handlers
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -40,21 +41,25 @@ default_data_dir = organizer.default_data_dir      # one rule for the app, the c
 
 
 class _Capture(logging.Handler):
-    def __init__(self):
+    def __init__(self, on_line=None):
         super().__init__(logging.INFO)
         self.lines = []
+        self.on_line = on_line
 
     def emit(self, record):
         try:
-            self.lines.append(record.getMessage())
+            line = record.getMessage()
+            self.lines.append(line)
+            if self.on_line:
+                self.on_line(line)
         except Exception:
             pass
 
 
 @contextlib.contextmanager
-def _capturing():
+def _capturing(on_line=None):
     """Collect everything the engine logs or prints while the block runs."""
-    handler, out = _Capture(), io.StringIO()
+    handler, out = _Capture(on_line), io.StringIO()
     old_level = organizer.log.level
     organizer.log.addHandler(handler)
     organizer.log.setLevel(logging.INFO)
@@ -71,8 +76,7 @@ PLAN_LINE = re.compile(r"^(?:\[dry-run\] )?(.+?) -> (.+?)  \[(.+)\]$")
 
 class Backend:
     def __init__(self, data_dir=None):
-        if data_dir:
-            organizer.DATA_DIR = Path(data_dir)
+        organizer.DATA_DIR = Path(data_dir) if data_dir else None          # no folder given: the user's own default
         organizer.history_dir.cache_clear()               # the engine remembers its history folder: look again
         self.data_dir = organizer.data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -114,8 +118,8 @@ class Backend:
         try:
             folder = self.data_dir / "history"
             folder.mkdir(parents=True, exist_ok=True)
-            handler = logging.handlers.RotatingFileHandler(folder / "organizer.log", maxBytes=1_000_000,
-                                                           backupCount=3, encoding="utf-8")
+            handler = organizer._QuietRotatingHandler(folder / "organizer.log", maxBytes=1_000_000,
+                                                      backupCount=3, encoding="utf-8")
             handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S"))
             handler.addFilter(organizer._SafeText())
             organizer.log.addHandler(handler)
@@ -153,6 +157,13 @@ class Backend:
             raise BackendError("Your settings file is damaged. Press 'Reset to Standard' in Settings.", "damaged")
         cfg.update(user)
         organizer._fix_extension_dots(cfg)
+        probe = copy.deepcopy(cfg)
+        probe["source"] = "."
+        try:
+            organizer.validate_config(probe)                # a wrong value becomes a message, never a crash screen
+        except SystemExit as exc:
+            raise BackendError(f"{exc.code}\nOpen Settings and press 'Reset to Standard' to start fresh "
+                               f"(a backup of your file is kept).", "damaged")
         return cfg
 
     def save_config(self, cfg):
@@ -162,8 +173,12 @@ class Backend:
             organizer.validate_config(probe)
         except SystemExit as exc:
             raise BackendError(str(exc.code))
-        self._backup_config()
-        self._write_config(cfg)
+        try:
+            self._backup_config()
+            self._write_config(cfg)
+        except OSError as exc:
+            raise BackendError(f"Your settings could not be saved ({exc}). Check that the disk is not full and that "
+                               f"{self.data_dir} can be written to.")
 
     def reset_damaged(self):
         self._backup_config()
@@ -181,7 +196,10 @@ class Backend:
     def set_app_settings(self, **changes):
         current = self.app_settings()
         current.update(changes)
-        self.settings_path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+        try:
+            self.settings_path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+        except OSError:
+            pass                                       # only remembers the last folder etc.; never worth an error
 
     # ------------------------------------------------------------------ presets (ways of organizing)
     def list_presets(self):
@@ -217,7 +235,10 @@ class Backend:
 
     def apply_preset(self, key):
         """Switch to a ready-made way of organizing; your watched folders and own ignore list are kept."""
-        current = self.load_config() if self.config_path.exists() else organizer.DEFAULT_CONFIG
+        try:
+            current = self.load_config() if self.config_path.exists() else organizer.DEFAULT_CONFIG
+        except BackendError:                                # damaged settings: starting fresh must still work
+            current = organizer.DEFAULT_CONFIG
         new = self.build_preset_config(key)
         new["watch"] = list(current.get("watch", []))
         extras = [p for p in current.get("ignore_patterns", []) if p not in organizer.DEFAULT_CONFIG["ignore_patterns"]]
@@ -275,8 +296,9 @@ class Backend:
                 re.compile(rx)
             except re.error as exc:
                 raise BackendError(f"The pattern (regex) is not valid: {exc}")
-            if organizer.regex_looks_slow(rx):
-                raise BackendError("That pattern (regex) repeats inside repeats and could freeze the program. Simplify it.")
+            if organizer.regex_looks_slow(rx) or not organizer.regex_is_safe(rx):
+                raise BackendError("That pattern (regex) can take forever on some file names and could freeze the "
+                                   "program. Make it simpler (for example without repeats inside repeats).")
             out["regex"] = rx
         for key in ("min_size_mb", "max_size_mb"):
             if rule.get(key) not in (None, ""):
@@ -392,7 +414,7 @@ class Backend:
         return [w if isinstance(w, str) else w.get("path", "") for w in self.load_config().get("watch", [])]
 
     def add_watch(self, path):
-        path = str(Path(path).expanduser())
+        path = self.clean_folder(path)
         if not Path(path).is_dir():
             raise BackendError(f"That folder does not exist: {path}")
         cfg = self.load_config()
@@ -420,10 +442,18 @@ class Backend:
         self.save_config(cfg)
 
     # ------------------------------------------------------------------ organizing
+    @staticmethod
+    def clean_folder(text):
+        """A folder typed or pasted by a person: remove spaces and the quotes that Windows 'Copy as path' adds,
+        and expand ~ and %VARIABLES% such as %USERPROFILE%."""
+        s = str(text or "").strip().strip('"').strip("'").strip()
+        return os.path.expandvars(os.path.expanduser(s))
+
     def _prepare(self, folder, include_new, recursive, force):
         self._use()
-        base = Path(folder).expanduser()
-        if not str(folder).strip() or not base.is_dir():
+        folder = self.clean_folder(folder)
+        base = Path(folder)
+        if not folder or not base.is_dir():
             raise BackendError(f"Choose a folder that exists. ({folder})")
         base = base.resolve()
         cfg = self.load_config()
@@ -444,7 +474,13 @@ class Backend:
         cfg, base = self._prepare(folder, include_new, recursive, force)
         result = {"folder": str(base), "dry_run": dry_run, "plan": [], "stats": {}, "lines": [], "status": "ok"}
         mode = "scheduled" if scheduled else "manual"
-        with _capturing() as (cap, out):
+        organizer.STOP.clear()
+        self._progress = {"moved": 0, "active": not dry_run, "folder": str(base)}
+
+        def count(line):
+            if not dry_run and PLAN_LINE.match(line) and not line.startswith(("summary", "done", "tip")):
+                self._progress["moved"] += 1
+        with _capturing(count) as (cap, out):
             pause = None if dry_run else organizer.get_pause()
             if pause and scheduled:
                 result["status"] = "paused"
@@ -466,12 +502,21 @@ class Backend:
                         if not dry_run:
                             organizer.record_run(base, stats, mode, "stopped" if stats.get("aborted") else "ok")
                             organizer.maybe_auto_archive(cfg, base, False)
+        self._progress["active"] = False
         result["lines"] = list(cap.lines)
         for line in cap.lines:
             m = PLAN_LINE.match(line)
             if m and not line.startswith(("summary", "done", "tip")):
                 result["plan"].append({"name": m.group(1), "dest": m.group(2), "rule": m.group(3)})
         return result
+
+    def request_stop(self):
+        """Ask the running organize to stop after the current file (what was moved can still be undone)."""
+        organizer.STOP.set()
+
+    def progress(self):
+        """How many files the current run has moved so far."""
+        return dict(getattr(self, "_progress", {"moved": 0, "active": False, "folder": ""}))
 
     def run_all(self, dry_run=False, scheduled=False):
         out = []
@@ -485,8 +530,9 @@ class Backend:
     # ------------------------------------------------------------------ history and undo
     def _base(self, folder):
         self._use()
-        base = Path(folder).expanduser()
-        if not base.is_dir():
+        folder = self.clean_folder(folder)
+        base = Path(folder)
+        if not folder or not base.is_dir():
             raise BackendError(f"Choose a folder that exists. ({folder})")
         return base.resolve()
 
@@ -620,3 +666,168 @@ class Backend:
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text('Set sh = CreateObject("WScript.Shell")\r\nsh.Run "' + command.replace('"', '""') + '", 0, False\r\n',
                      encoding="utf-8")
+
+    # ------------------------------------------------------------------ home screen
+    def home_summary(self):
+        """Everything the Home screen shows at a glance."""
+        try:
+            watched, preset = self.get_watch(), self.current_preset()
+        except BackendError:
+            watched, preset = [], ("(settings need attention)", False)
+        runs = self.recent_runs(300)
+        week_ago = time.time() - 7 * 86400
+        moved_week = 0
+        for entry in runs:
+            try:
+                if datetime.fromisoformat(str(entry.get("time", ""))).timestamp() >= week_ago:
+                    moved_week += int(entry.get("moved") or 0)
+            except (ValueError, TypeError):
+                continue
+        status = self.setup_status()
+        return {"watched": len(watched), "preset": preset[0], "customized": preset[1], "last": runs[0] if runs else None,
+                "moved_week": moved_week, "paused": self.pause_status(), "task": status["task"],
+                "windows": status["windows"], "auto_in_app": bool(self.app_settings().get("auto_enabled"))}
+
+    # ------------------------------------------------------------------ setup and repair (no black console needed)
+    @staticmethod
+    def _on_windows():
+        return sys.platform.startswith("win")
+
+    @staticmethod
+    def _setup_module():
+        import setup_windows
+        return setup_windows
+
+    def setup_status(self):
+        out = {"windows": self._on_windows(), "task": None, "menu": None, "minutes": 30, "watch": []}
+        try:
+            cfg = self.load_config()
+            out["minutes"] = int(cfg.get("schedule_minutes", 30))
+            out["watch"] = self.get_watch()
+        except (BackendError, TypeError, ValueError):
+            pass
+        if out["windows"]:
+            try:
+                module = self._setup_module()
+                out["task"], out["menu"] = bool(module.task_exists()), bool(module.menu_installed())
+            except Exception:
+                pass
+        return out
+
+    def install_background(self, minutes):
+        """Turn on automatic tidying of the watched folders with Windows Task Scheduler."""
+        if not self._on_windows():
+            raise BackendError("Background tidying uses Windows Task Scheduler, so it can only be set up on Windows. "
+                               "(While the app is open, 'Keep my watched folders tidy' in Settings works everywhere.)")
+        try:
+            minutes = int(str(minutes).strip())
+        except ValueError:
+            raise BackendError("How often? Type a whole number of minutes between 5 and 1440.")
+        if not 5 <= minutes <= 1440:
+            raise BackendError("How often? Type a whole number of minutes between 5 and 1440.")
+        if not self.get_watch():
+            raise BackendError("Add at least one watched folder first (My Rules, then Watched folders).")
+        cfg = self.load_config()
+        cfg["schedule_minutes"] = minutes
+        self.save_config(cfg)
+        ok, message = self._setup_module().create_task(minutes)
+        if not ok:
+            raise BackendError("Windows could not create the task: " + str(message))
+        return message
+
+    def remove_background(self):
+        if not self._on_windows():
+            raise BackendError("Background tidying uses Windows Task Scheduler, which only exists on Windows.")
+        return bool(self._setup_module().delete_task())
+
+    def install_menu(self):
+        if not self._on_windows():
+            raise BackendError("The right-click menu is a Windows feature.")
+        try:
+            self._setup_module().add_menu()
+        except OSError as exc:
+            raise BackendError(f"The right-click menu could not be added: {exc}")
+
+    def remove_menu(self):
+        if not self._on_windows():
+            raise BackendError("The right-click menu is a Windows feature.")
+        return bool(self._setup_module().remove_menu())
+
+    def repair(self, fix=False):
+        """Run the repair tool inside the app. Returns (text, exit code). fix=False only looks."""
+        import importlib
+        old_home = os.environ.get("ORGANIZER_HOME")
+        os.environ["ORGANIZER_HOME"] = str(self.data_dir)
+        try:
+            import repair
+            importlib.reload(repair)                    # it works out its folders when it is loaded
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                try:
+                    code = repair.main(["--fix", "--yes"] if fix else ["--check"])
+                except SystemExit as exc:
+                    code = exc.code
+            return buf.getvalue(), (code or 0)
+        finally:
+            if old_home is None:
+                os.environ.pop("ORGANIZER_HOME", None)
+            else:
+                os.environ["ORGANIZER_HOME"] = old_home
+
+    def support_report(self):
+        """Write a report (to send when asking for help) and return where it is."""
+        import importlib
+        old_home = os.environ.get("ORGANIZER_HOME")
+        os.environ["ORGANIZER_HOME"] = str(self.data_dir)
+        try:
+            import repair
+            importlib.reload(repair)
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    repair.main(["--report"])
+                except SystemExit:
+                    pass
+            return self.data_dir / "Organizer-report.txt"
+        finally:
+            if old_home is None:
+                os.environ.pop("ORGANIZER_HOME", None)
+            else:
+                os.environ["ORGANIZER_HOME"] = old_home
+
+    @staticmethod
+    def shortcut_script(link, target, arguments, workdir):
+        """The tiny Windows script that creates a shortcut (kept separate so it can be checked)."""
+        def q(text):
+            return str(text).replace('"', '""')
+        return ('Set shell = CreateObject("WScript.Shell")\r\n'
+                f'Set link = shell.CreateShortcut("{q(link)}")\r\n'
+                f'link.TargetPath = "{q(target)}"\r\n'
+                f'link.Arguments = "{q(arguments)}"\r\n'
+                f'link.WorkingDirectory = "{q(workdir)}"\r\n'
+                'link.Description = "Organizer"\r\n'
+                'link.Save\r\n')
+
+    def create_desktop_shortcut(self, desktop=None, runner=None):
+        if not self._on_windows() and desktop is None:
+            raise BackendError("Desktop shortcuts are created on Windows only.")
+        desktop = Path(desktop) if desktop else Path(os.environ.get("USERPROFILE") or Path.home()) / "Desktop"
+        link = desktop / "Organizer.lnk"
+        if getattr(sys, "frozen", False):
+            target, arguments = sys.executable, ""
+        else:
+            pyw = Path(sys.executable).with_name("pythonw.exe")
+            target = str(pyw if pyw.exists() else sys.executable)
+            arguments = f'"{APP_DIR / "organizer_app.py"}"'
+        script = self.shortcut_script(link, target, arguments, APP_DIR)
+        desktop.mkdir(parents=True, exist_ok=True)
+        vbs = Path(tempfile.gettempdir()) / "organizer_make_shortcut.vbs"
+        vbs.write_text(script, encoding="utf-16")
+        try:
+            done = (runner or subprocess.run)(["cscript", "//nologo", str(vbs)], capture_output=True, text=True)
+            if getattr(done, "returncode", 0) != 0:
+                raise BackendError("Windows could not create the shortcut: " + str(getattr(done, "stderr", "")).strip())
+        except OSError as exc:
+            raise BackendError(f"Windows could not create the shortcut: {exc}")
+        finally:
+            vbs.unlink(missing_ok=True)
+        return link

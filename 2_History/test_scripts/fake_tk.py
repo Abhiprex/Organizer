@@ -13,6 +13,7 @@ class W:
     def bind(self,ev,fn,*a): self.bound[ev]=fn
     def configure(self,**k):
         if "values" in k: self.vals=list(k["values"])
+        if "state" in k: self.state=k["state"]
     config=configure
     def set(self,v): self.cur=v
     def get(self,*a): return self.cur
@@ -48,6 +49,7 @@ class Tk(W):
     def winfo_screenheight(self): return 1080
 class Style(W):
     def theme_names(self): return ("clam","default")
+    def configure(self,*a,**k): pass
 script={"askyesno":True,"askstring":[],"askdirectory":"","askopenfilename":"","asksaveasfilename":""}
 log=[]
 def install():

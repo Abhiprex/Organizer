@@ -1,4 +1,4 @@
-import os; os.environ["PK"]=os.environ.get("PK","/tmp/nb271")
+import os; os.environ["PK"]=os.environ.get("PK","/tmp/nb281")
 exec(open("/home/claude/t/pre3.py").read()); D="/tmp/V/"; shutil.rmtree(D,ignore_errors=True); os.makedirs(D); os.chmod(D,0o777)
 def cfgx(**kw):
     c=json.load(open(PK+"/organizer_config.json")); c.update(kw); n=f"/tmp/V/c{time.time_ns()}.json"; json.dump(c,open(n,"w")); return n
@@ -34,7 +34,7 @@ def f7():
     p=D+"7"; mk(p,{"a.pdf":"1"}); os.chmod(p,0o555); rc,o=org(p,user=True); return "permission denied" in o,[l[9:80] for l in o.splitlines() if "permission" in l][:1]
 V(7,"permission error says permission denied",f7)
 def f8():
-    p=D+"8"; mk(p,{f"f{i}.pdf":str(i) for i in range(20)}); org(p); h=[x for x in os.listdir(PK+"/history") if x.startswith("8_")][0]; d=open(PK+"/history/"+h,"rb").read(); open(PK+"/history/"+h,"wb").write(d[:-25]); rc,o=org(p,"--undo")
+    p=D+"8"; mk(p,{f"f{i}.pdf":str(i) for i in range(20)}); org(p); h=[x for x in os.listdir(HIST) if x.startswith("8_")][0]; d=open(HIST+"/"+h,"rb").read(); open(HIST+"/"+h,"wb").write(d[:-25]); rc,o=org(p,"--undo")
     return "damaged line" in o and "NOT put back" in o,o.strip().splitlines()[-1][-70:]
 V(8,"damaged history line: clear warning at undo",f8)
 mk(D+"9",{"~$report.docx":"1","report.docx":"2"}); org(D+"9"); V(9,"~$ temp file ignored",lambda:(os.path.exists(D+"9/~$report.docx"),allf(D+"9")))
@@ -63,7 +63,7 @@ def f12():
     p=D+"12"; mk(p,{"a.pdf":"1"}); c=cfgx(); j=json.load(open(c)); j["rules"].insert(0,{"name":"mine","extensions":["pdf"],"dest":"MyPDFs","custom":True}); json.dump(j,open(c,"w")); rc,o=org(p,cfg=c); return (find(p,"a.pdf") or "").startswith("MyPDFs"),"dot added automatically"
 V(12,"extension written without a dot still works",f12)
 def f14():
-    p=D+"14"; mk(p,{"a.pdf":"1"}); os.system(f"chmod -R 555 {PK}/history"); rc,o=org(p,user=True); os.system(f"chmod -R 777 {PK}/history")
+    p=D+"14"; mk(p,{"a.pdf":"1"}); os.system(f"chmod -R 555 {HIST}"); rc,o=org(p,user=True,keep_perms=True); os.system(f"chmod -R 777 {HIST}")
     return (os.path.exists(p+"/a.pdf") and "read-only" in o and not os.path.exists(p+"/.organizer_history.jsonl")),o.strip().splitlines()[-1][:70]
 V(14,"read-only Organizer folder: stops clearly",f14)
 def f15():

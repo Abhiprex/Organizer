@@ -1,5 +1,14 @@
 # Organizer - possible updates
 
+## Done in 2.9: the full interface (Home, Setup and Repair, Stop + progress, no console window)
+
+## NEXT ideas (a whole new feature = 3.0)
+- Drag a folder onto the window (needs an extra package), light / dark theme, a rule wizard ("files from this website", "bigger than...")
+- A real Windows installer (one file: install, shortcuts, uninstall) and a signed .exe
+- Notifications after a run, an HTML / CSV run report, sorting by download source, learning from your corrections
+- Make the shipped default settings generic (the sample topics RTOS / IoT / ARM are the author's own, in the 'Embedded engineer' preset)
+- Real-PC checks of everything marked 'not proven'
+
 ## 0. Done in 2.8: the desktop app (see CHANGELOG). First thing to do: run app.bat on Windows and send a screenshot or the error text of anything that looks wrong.
 
 ### App ideas for next time

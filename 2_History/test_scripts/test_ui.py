@@ -34,9 +34,12 @@ def run_scenario():
             fp=p/f; fp.parent.mkdir(parents=True,exist_ok=True); fp.write_text(c); t=time.time()-age*86400; os.utime(fp,(t,t))
         return p
     def paths(p): return sorted(str(x.relative_to(p)).replace("\\","/") for x in p.rglob("*") if x.is_file())
-    fake_tk.script["askstring"]=["3"]; fake_tk.script["askyesno"]=True  # 3 = Student
+    fake_tk.script["askyesno"]=True
     a=app.App()
-    T("app starts and builds 5 tabs",lambda:(a.notebook.tabs==["Organize","History","My Rules","Dashboard","Settings"],a.notebook.tabs))
+    T("app starts and builds 7 tabs",lambda:(a.notebook.tabs==["Home","Organize","History","My Rules","Dashboard","Setup and Repair","Settings"],a.notebook.tabs))
+    class FakeFirstRun:
+        def __init__(self,parent,presets,downloads_exists): self.result=("student",True)
+    app.FirstRunDialog=FakeFirstRun
     a.first_run_wizard(); drain(a)
     T("first-run wizard: picks Student way + watches Downloads",lambda:(a.backend.current_preset()[0]=="Student" and a.backend.get_watch()==[str(Path(home)/"Downloads")] and a.backend.app_settings()["first_run_done"],a.backend.current_preset()))
     p=folder({"Assignment 1.pdf":"1","photo.jpg":"2","a.zip":"3","12345678":"n"})
@@ -45,7 +48,7 @@ def run_scenario():
     T("Organize tab: preview fills the list and moves nothing",lambda:(len(a.plan_tree.rows)==4 and paths(p)==["12345678","Assignment 1.pdf","a.zip","photo.jpg"] and "4 file" in a.plan_note.get(),(a.plan_note.get(),list(a.plan_tree.rows.values())[:1])))
     a.organize_clicked(); drain(a); drain(a)
     T("Organize tab: organize now asks, then moves",lambda:("Documents/PDF/Assignments/Assignment 1.pdf" in paths(p) and "Done" in a.plan_note.get(),(paths(p),a.plan_note.get())))
-    a.notebook.idx=1; a._tab_changed(); drain(a)
+    a.notebook.idx=2; a._tab_changed(); drain(a)
     T("History tab: lists the run",lambda:(len(a.runs_tree.rows)==1,a.runs_tree.rows))
     a.runs_tree.sel=[next(iter(a.runs_tree.rows))]; a.show_run_items(); drain(a)
     T("History tab: shows the files of the run",lambda:(len(a.items_tree.rows)==4,a.items_tree.rows))
@@ -55,7 +58,7 @@ def run_scenario():
     T("History tab: undo the run",lambda:((p/"a.zip").exists() and (p/"Assignment 1.pdf").exists(),paths(p)))
     a.organize_clicked(); drain(a); drain(a); a.undo_last(); drain(a)
     T("Undo last run button",lambda:((p/"a.zip").exists(),paths(p)))
-    a.notebook.idx=2; a._tab_changed()
+    a.notebook.idx=3; a._tab_changed()
     T("My Rules tab: rules, topics, ignore, watch lists filled",lambda:(len(a.rules_tree.rows)>=10 and "Assignments" in [v[0] for v in a.topics_tree.rows.values()] and len(a.watch_list.items)==1 and len(a.ignore_list.items)>=5,(len(a.rules_tree.rows),len(a.watch_list.items))))
     class FakeDialog:
         nxt=None
@@ -88,7 +91,7 @@ def run_scenario():
     T("Watched folders: add",lambda:(str(w2) in a.watch_list.items and str(w2) in a.watch_combos[0].vals,a.watch_list.items))
     a.watch_list.sel=(a.watch_list.items.index(str(w2)),); a.watch_remove()
     T("Watched folders: remove",lambda:(str(w2) not in a.watch_list.items,""))
-    a.notebook.idx=3; a._tab_changed(); a.dash_health(); drain(a)
+    a.notebook.idx=4; a._tab_changed(); a.dash_health(); drain(a)
     T("Dashboard: health check text",lambda:("Organizer" in a.report.text,a.report.text[:80]))
     a.folder_var.set(str(p)); a.dash_space(); drain(a)
     T("Dashboard: space report",lambda:("Space" in a.report.text or "space" in a.report.text,a.report.text[:80]))
@@ -101,7 +104,7 @@ def run_scenario():
     a.dash_resume()
     T("Dashboard: resume",lambda:("on" in a.pause_label.get(),a.pause_label.get()))
     T("Dashboard: recent runs listed",lambda:(len(a.recent_tree.rows)>=1,a.recent_tree.rows))
-    a.notebook.idx=4; a._tab_changed()
+    a.notebook.idx=6; a._tab_changed()
     T("Settings: shows current way and options",lambda:("Student" in a.preset_label.get() and a.opt_conflict.get()=="rename",(a.preset_label.get(),a.opt_conflict.get())))
     a.preset_combo.set("Photographer"); a.show_preset_text(); a.apply_preset()
     T("Settings: switch to Photographer",lambda:("Photographer" in a.preset_label.get(),a.preset_label.get()))
@@ -169,7 +172,12 @@ def run_scenario():
 @unittest.skipIf(os.name == "nt", "the fake-Tk click-through is only run on Linux/macOS")
 class WindowTests(unittest.TestCase):
     def test_click_through_every_tab(self):
-        failures = run_scenario()
+        import threading
+        original = threading.Thread
+        try:
+            failures = run_scenario()
+        finally:
+            threading.Thread = original
         self.assertEqual(failures, [])
 
 

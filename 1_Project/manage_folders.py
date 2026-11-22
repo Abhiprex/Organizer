@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Organizer 2.8 - manage your folders, topics, watched folders and clean-up (no JSON editing needed)
+Organizer 2.9 - manage your folders, topics, watched folders and clean-up (no JSON editing needed)
 
 Use it to send SPECIFIC files (for example everything that belongs to one project: its
 README, .bat, .xml and .exe files) to a folder of your choice, instead of the common
@@ -673,7 +673,7 @@ def menu_unknown(cfg, path):
 
 
 def menu(cfg, path):
-    print("\n=== Organizer 2.8 - my folders ===")
+    print("\n=== Organizer 2.9 - my folders ===")
     print(f"Settings file: {path}")
     while True:
         print("""

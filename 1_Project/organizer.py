@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Organizer 2.8 (organizer.py) - a configurable, cross-platform folder organizer (stdlib only).
+Organizer 2.9 (organizer.py) - a configurable, cross-platform folder organizer (stdlib only).
 
 Features
   * Rule-based sorting: extension, filename glob, regex, file size
@@ -73,11 +73,12 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-__version__ = "2.8"
+__version__ = "2.9"
 
 HISTORY_FILE = ".organizer_history.jsonl"   # legacy location (inside the organized folder)
 SCRIPT_DIR = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
               else Path(__file__).resolve().parent)       # a built .exe keeps its files next to itself
+STOP = threading.Event()   # the window sets this to ask a running organize to stop after the current file
 DATA_DIR = None        # the desktop app sets this to a per-user folder so several users never share history
 SKIP_DIR_NAMES = {"System Volume Information", "node_modules", "__pycache__", "venv", ".venv"}
 # A folder counts as a "project" if it has any STRONG marker, or two or more WEAK ones.
@@ -232,13 +233,18 @@ def ensure_user_config():
     shipped = SCRIPT_DIR / DEFAULT_CONFIG_NAME
     if path.exists() or path == shipped:
         return path
+    tmp = path.with_name(path.name + ".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if shipped.exists():
-            shutil.copy2(shipped, path)
+            shutil.copyfile(shipped, tmp)              # copy under another name, then rename: never a half-written file
+            os.replace(tmp, path)
             return path
     except OSError:
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
     return shipped
 
 
@@ -257,6 +263,21 @@ def _migrate_old_history(new_dir):
         pass
 
 
+def _merge_fallback_history(primary):
+    """If the main history folder was full or read-only for a while, records went to ~/Organizer/history.
+    Once the main folder works again they are appended to it, so undo finds everything."""
+    fallback = Path.home() / "Organizer" / "history"
+    try:
+        if fallback == primary or not fallback.is_dir():
+            return
+        for item in sorted(fallback.glob("*.jsonl")):
+            with open(primary / item.name, "a", encoding="utf-8") as out:
+                out.write(item.read_text(encoding="utf-8", errors="replace"))
+            item.rename(item.with_suffix(".merged"))
+    except OSError:
+        pass
+
+
 @functools.lru_cache(maxsize=1)
 def history_dir():
     """<data folder>/history (per user), or ~/Organizer/history if that is not writable."""
@@ -268,6 +289,11 @@ def history_dir():
             probe.write_text("ok")
             probe.unlink()
             _migrate_old_history(candidate)
+            if candidate == candidates[0]:
+                _merge_fallback_history(candidate)
+            else:
+                log.warning("your Organizer data folder cannot be written to (disk full or read-only), so undo "
+                            "records are kept in %s for now", candidate)
             return candidate
         except OSError:
             continue
@@ -290,8 +316,8 @@ def migrate_legacy_history(base):
     if not legacy.exists() or legacy == target:
         return
     try:
-        old = legacy.read_text(encoding="utf-8")
-        new = target.read_text(encoding="utf-8") if target.exists() else ""
+        old = legacy.read_text(encoding="utf-8", errors="replace")
+        new = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
         target.write_text(old + new, encoding="utf-8")  # old runs first, newest last
         legacy.unlink()
         log.info("moved old history file into %s", target.parent)
@@ -326,7 +352,8 @@ def _fix_extension_dots(cfg):
         if isinstance(exts, list) and any(isinstance(e, str) and e and not e.startswith(".") for e in exts):
             rule["extensions"] = [("." + e if isinstance(e, str) and e and not e.startswith(".") else e) for e in exts]
             log.warning('Rule "%s": added the missing dot to its extensions (write ".pdf", not "pdf").', rule.get("name", "?"))
-        for sub in (rule.get("sub_rules", []) if isinstance(rule, dict) else []):
+        subs = rule.get("sub_rules") if isinstance(rule, dict) else None
+        for sub in (subs if isinstance(subs, list) else []):
             fix(sub)
     rules = cfg.get("rules")
     if isinstance(rules, list):
@@ -392,6 +419,31 @@ def regex_looks_slow(pattern):
     return bool(_NESTED_REPEAT.search(pattern))
 
 
+_VETTED = {}
+_VET_SAMPLES = ["a" * 40 + "!", "A" * 40 + "!", "ab" * 25 + "!", "0" * 40 + "x", " " * 40 + "x",
+                "a" * 20 + "b" * 20 + "!", "x" * 3000, "word " * 12 + "!"]
+
+
+def regex_is_safe(pattern, seconds=2.0):
+    """Try the pattern on awkward names in a separate process. A pattern that takes ages (for example
+    (a|aa)+ ) would freeze everything - the app's worker threads cannot be interrupted - so it is refused.
+    The answer is remembered for the rest of this run."""
+    if pattern in _VETTED:
+        return _VETTED[pattern]
+    ok = True
+    if not getattr(sys, "frozen", False):          # inside a built .exe there is no python to ask
+        code = "import re, sys\np = re.compile(sys.argv[1], re.I)\nfor s in sys.argv[2:]:\n    p.search(s)\n"
+        try:
+            subprocess.run([sys.executable, "-c", code, pattern, *_VET_SAMPLES], timeout=seconds,
+                           capture_output=True, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            ok = False
+        except Exception:
+            ok = True
+    _VETTED[pattern] = ok
+    return ok
+
+
 class _RegexTimeout(Exception):
     pass
 
@@ -448,11 +500,12 @@ def topic_parts(cfg, path):
     """Folder for the first subject in cfg["topics"] whose keyword appears in the file name.
 
     Case-insensitive; '_', '-', '.' and spaces count the same, and a keyword must not sit
-    inside a longer word (so "arm" matches "ARM_Theory" but not "alarm").
+    inside a longer word (so "arm" matches "ARM_Theory" but not "alarm"). The topic's own name
+    (e.g. "Microcontrollers") is always a keyword too.
     """
     text = re.sub(r"[^a-z0-9]+", " ", path.stem.lower())
     for topic, words in cfg.get("topics", {}).items():
-        for word in words:
+        for word in list(words) + [topic]:             # the topic's own name always counts as a keyword
             word = re.sub(r"[^a-z0-9]+", " ", word.lower()).strip()
             if word and re.search(rf"(?<![a-z]){re.escape(word)}(?![a-z])", text):
                 return [topic]
@@ -576,25 +629,106 @@ def pick_destination(cfg, base, path, size, unknown_counts=None):
     return None, None
 
 
+def _is_num(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_text_list(value):
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def _check_kinds(block, name, kinds):
+    for key, (test, wanted) in kinds.items():
+        if key in block and not test(block[key]):
+            sys.exit(f'Settings problem: "{name}{key}" must be {wanted}.')
+
+
+def _kind(value):
+    if isinstance(value, bool):
+        return "true or false"
+    if isinstance(value, (int, float)):
+        return "a number"
+    if isinstance(value, str):
+        return "text"
+    if isinstance(value, list):
+        return "a list"
+    if isinstance(value, dict):
+        return "a settings block"
+    return "empty"
+
+
+def _check_like_defaults(cfg, defaults, prefix):
+    """Every setting must be the same kind of value as its default (text, number, true/false, list, block)."""
+    for key, default in defaults.items():
+        if key not in cfg or key in ("rules", "topics") or default is None:
+            continue
+        value, wanted = cfg[key], _kind(default)
+        if _kind(value) != wanted:
+            sys.exit(f'Settings problem: "{prefix}{key}" must be {wanted}, not {_kind(value)}.')
+        if isinstance(default, dict) and isinstance(value, dict):
+            _check_like_defaults(value, default, f"{prefix}{key}.")
+
+
 def validate_config(cfg):
-    """Fail early on a typo in a subfolder mode instead of erroring per file."""
-    if cfg.get("on_conflict") not in {"rename", "skip", "overwrite"}:
+    """Fail early with a clear message (instead of a crash screen) when a setting is wrong."""
+    if not isinstance(cfg, dict):
+        sys.exit("Settings problem: the settings file must contain one {...} block.")
+    text, flag, number, words = (lambda v: isinstance(v, str)), (lambda v: isinstance(v, bool)), _is_num, _is_text_list
+    _check_kinds(cfg, "", {
+        "source": (text, "text (a folder path)"), "recursive": (flag, "true or false"),
+        "min_age_seconds": (number, "a number"), "subfolders": (words, 'a list of text, e.g. ["year"]'),
+        "dedupe_identical": (flag, "true or false"), "duplicates_folder": (text, "text (a folder name)"),
+        "other_folder": (text, "text (a folder name)"),
+        "topic_default": (lambda v: v is None or isinstance(v, str), "text (a folder name) or empty"),
+        "ignore_patterns": (words, 'a list of text, e.g. ["*.log"]'),
+        "rules": (lambda v: isinstance(v, list), "a list of rules"),
+        "topics": (lambda v: isinstance(v, dict), "a block like {\"RTOS\": [\"rtos\"]}"),
+        "watch": (lambda v: isinstance(v, list), "a list of folders"),
+        "folders": (lambda v: isinstance(v, dict), "a settings block"),
+        "cleanup": (lambda v: isinstance(v, dict), "a settings block"),
+        "unknown_extensions": (lambda v: isinstance(v, dict), "a settings block")})
+    _check_like_defaults(cfg, DEFAULT_CONFIG, "")
+    if not isinstance(cfg.get("rules"), list):
+        sys.exit('Settings problem: "rules" is missing or is not a list of rules.')
+    if isinstance(cfg.get("folders"), dict):
+        _check_kinds(cfg["folders"], "folders.", {
+            "enabled": (flag, "true or false"), "dest": (text, "text (a folder name)"),
+            "min_age_hours": (number, "a number"), "skip_if_contains": (words, "a list of text"),
+            "ignore": (words, "a list of text"), "rules": (lambda v: isinstance(v, list), "a list"),
+            "unmatched": (lambda v: v is None or isinstance(v, str), "text (a folder name) or empty")})
+    if isinstance(cfg.get("cleanup"), dict):
+        _check_kinds(cfg["cleanup"], "cleanup.", {
+            "enabled": (flag, "true or false"), "archive_dest": (text, "text (a folder name)"),
+            "rules": (lambda v: isinstance(v, list), "a list")})
+    if any(not isinstance(v, list) or not all(isinstance(x, str) for x in v) for v in cfg.get("topics", {}).values()):
+        sys.exit('Settings problem: each topic needs a list of words, e.g. {"RTOS": ["rtos", "freertos"]}.')
+    if not isinstance(cfg.get("on_conflict"), str) or cfg.get("on_conflict") not in {"rename", "skip", "overwrite"}:
         sys.exit("on_conflict must be rename, skip, or overwrite")
     if cfg.get("min_age_seconds", 0) < 0:
         sys.exit("min_age_seconds cannot be negative")
     for number, rule in enumerate(cfg["rules"], 1):
         if not isinstance(rule, dict) or "name" not in rule or "dest" not in rule:
             sys.exit(f'Rule #{number} in the config needs both a "name" and a "dest".')
+        if not isinstance(rule["name"], str) or not isinstance(rule["dest"], str):
+            sys.exit(f'Rule #{number}: "name" and "dest" must be text.')
         for key in ("extensions", "patterns"):
-            if key in rule and not isinstance(rule[key], list):
-                sys.exit(f'Rule "{rule["name"]}": "{key}" must be a list, e.g. ["README.md", "build.bat"].')
+            if key in rule and not _is_text_list(rule[key]):
+                sys.exit(f'Rule "{rule["name"]}": "{key}" must be a list of text, e.g. ["README.md", "build.bat"].')
+        _check_kinds(rule, f'rules["{rule["name"]}"].', {
+            "regex": (lambda v: isinstance(v, str), "text"), "min_size_mb": (_is_num, "a number"),
+            "max_size_mb": (_is_num, "a number"), "subfolders": (_is_text_list, 'a list of text, e.g. ["year"]'),
+            "enabled": (lambda v: isinstance(v, bool), "true or false"),
+            "custom": (lambda v: isinstance(v, bool), "true or false"),
+            "sub_rules": (lambda v: isinstance(v, list) and all(isinstance(s, dict) and isinstance(s.get("dest"), str)
+                                                                 for s in v), "a list of rules with a text \"dest\"")})
         if "regex" in rule:
             try:
                 re.compile(rule["regex"])
             except re.error as exc:
                 sys.exit(f'Rule "{rule["name"]}": invalid regex ({exc}).')
-            if regex_looks_slow(rule["regex"]):
-                log.warning('Rule "%s": the regex looks like it can run for ages (repeats inside repeats), '
+            if regex_looks_slow(rule["regex"]) or (rule.get("enabled", True) is not False
+                                                   and not regex_is_safe(rule["regex"])):
+                log.warning('Rule "%s": the regex can run for ages on some file names, '
                             'so this rule is switched off. Simplify it.', rule["name"])
                 rule["enabled"] = False
         if not any(k in rule for k in ("extensions", "patterns", "regex", "min_size_mb", "max_size_mb")):
@@ -980,17 +1114,29 @@ def iter_candidate_folders(cfg, fcfg, base, protected):
 # --------------------------------------------------------------------------- #
 # Core
 # --------------------------------------------------------------------------- #
+class HistoryWriteError(Exception):
+    """The undo record could not be saved (disk full, folder read-only...). Nothing is moved without a record."""
+
+
 def write_history_entries(base, history):
-    """Append the pending undo records to the history file and clear the list."""
+    """Append the pending undo records to the history file and clear the list.
+    Records are saved BEFORE the move they describe; if saving fails, the run stops instead of moving files
+    that could never be undone."""
     if not history:
         return
     try:
         with open(history_path(base), "a", encoding="utf-8") as fh:
             for entry in history:
                 fh.write(json.dumps(entry) + "\n")
+            fh.flush()
         history.clear()
     except OSError as exc:
-        log.error("items were moved but the history could not be saved (undo unavailable): %s", exc)
+        raise HistoryWriteError(str(exc))
+
+
+_HISTORY_STOP = ("Stopped: the undo history cannot be saved (%s). Nothing more is moved, because a file moved "
+                 "without a record could not be undone. Check that the disk is not full and that the Organizer "
+                 "data folder is writable.")
 
 
 def _permission_reason(exc):
@@ -1010,13 +1156,16 @@ def organize(cfg, base, dry_run=False):
     try:
         return _organize(cfg, base, dry_run, history)
     finally:
-        write_history_entries(base, history)
+        try:
+            write_history_entries(base, history)
+        except HistoryWriteError:
+            pass                                    # already reported; the records belong to moves that never happened
 
 
 def _organize(cfg, base, dry_run, history):
     if not dry_run and history_dir() is None:
         message = ("Nothing was moved: Organizer cannot save its undo history because its own folder is read-only. "
-                   "Put the Organizer folder somewhere you can write to (for example D:\\Organizer_2.8) and run again.")
+                   "Put the Organizer folder somewhere you can write to (for example D:\\Organizer) and run again.")
         log.error(message)
         sys.exit(message)
     if not dry_run:
@@ -1024,6 +1173,7 @@ def _organize(cfg, base, dry_run, history):
     run_id = uuid.uuid4().hex[:8]
     protected = protected_dirs(cfg, base)
     aborted = False
+    history_failed = False
     stats = {"moved": 0, "skipped": 0, "duplicates": 0, "errors": 0, "duplicate_bytes": 0}
     skip_reasons = Counter()
     moved_by_folder = Counter()
@@ -1051,9 +1201,13 @@ def _organize(cfg, base, dry_run, history):
                     unknown_counts[extension_key(item)] += 1
 
     for path in candidates:
-        if history:                                  # the previous move is saved before the next one starts
-            write_history_entries(base, history)
+        if STOP.is_set():
+            log.warning("Stopped on request. The files moved so far stay moved and can be undone.")
+            aborted = True
+            break
         try:
+            if history:                              # the previous move is saved before the next one starts
+                write_history_entries(base, history)
             reason = should_skip(cfg, path, protected)
             if reason:
                 log.debug("skip %s (%s)", path.name, reason)
@@ -1103,23 +1257,29 @@ def _organize(cfg, base, dry_run, history):
                         _fit_name(target.stem, f".backup-{run_id}", target.suffix)))
                     log.info("preserving overwritten file %s -> %s", target, backup)
                     if not dry_run:
-                        backup.parent.mkdir(parents=True, exist_ok=True)
                         history.append({"run": run_id, "src": str(target), "dst": str(backup),
                                         "time": datetime.now().isoformat(timespec="seconds")})
                         write_history_entries(base, history)          # saved BEFORE the move (crash-proof)
+                        backup.parent.mkdir(parents=True, exist_ok=True)
                         safe_move(target, backup)
 
             log.info("%s%s -> %s  [%s]", "[dry-run] " if dry_run else "", path.name, target.parent, rule_name)
             if not dry_run:
-                target.parent.mkdir(parents=True, exist_ok=True)
                 history.append({"run": run_id, "src": str(path), "dst": str(target),
                                 "time": datetime.now().isoformat(timespec="seconds")})
                 write_history_entries(base, history)                  # saved BEFORE the move (crash-proof)
+                target.parent.mkdir(parents=True, exist_ok=True)
                 safe_move(path, target)
             if not rule_name.startswith("Duplicate of"):
                 moved_by_folder[rule_name.split("/")[0]] += 1
                 index.add(target.parent, target if not dry_run else path, size, known_hash_of=path)
             stats["moved"] += 1
+        except HistoryWriteError as exc:
+            log.error(_HISTORY_STOP, exc)
+            stats["errors"] += 1
+            aborted = True
+            history_failed = True
+            break
         except PermissionError as exc:
             reason = _permission_reason(exc)
             log.warning("%s: %s", reason, path.name)
@@ -1150,13 +1310,19 @@ def _organize(cfg, base, dry_run, history):
             log.info("%s%s -> %s  [Other/%s]", "[dry-run] " if dry_run else "", item.name, target.parent, key.upper())
             try:
                 if not dry_run:
-                    target.parent.mkdir(parents=True, exist_ok=True)
                     history.append({"run": run_id, "src": str(item), "dst": str(target),
                                     "time": datetime.now().isoformat(timespec="seconds")})
                     write_history_entries(base, history)
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     safe_move(item, target)
                 moved_by_folder["Other"] += 1
                 stats["moved"] += 1
+            except HistoryWriteError as exc:
+                log.error(_HISTORY_STOP, exc)
+                stats["errors"] += 1
+                aborted = True
+                history_failed = True
+                break
             except OSError as exc:
                 log.error("could not tidy %s: %s", item.name, exc)
                 stats["errors"] += 1
@@ -1164,9 +1330,9 @@ def _organize(cfg, base, dry_run, history):
     fcfg = folders_cfg(cfg)
     if fcfg["enabled"] and not cfg["recursive"] and not aborted:
         for folder in iter_candidate_folders(cfg, fcfg, base, protected):
-            if history:
-                write_history_entries(base, history)
             try:
+                if history:
+                    write_history_entries(base, history)
                 dest_dir, label, reason = folder_target(cfg, fcfg, base, folder)
                 if dest_dir is None:
                     log.debug("folder %s left alone (%s)", folder.name, reason)
@@ -1177,13 +1343,19 @@ def _organize(cfg, base, dry_run, history):
                 target = unique_path(dest_dir / folder.name)
                 log.info("%s%s/ -> %s  [%s]", "[dry-run] " if dry_run else "", folder.name, target.parent, label)
                 if not dry_run:
-                    target.parent.mkdir(parents=True, exist_ok=True)
                     history.append({"run": run_id, "src": str(folder), "dst": str(target), "kind": "folder",
                                     "time": datetime.now().isoformat(timespec="seconds")})
                     write_history_entries(base, history)
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     os.rename(str(folder), str(target))          # a rename keeps the folder intact; never a copy
                 moved_by_folder[label] += 1
                 stats["moved"] += 1
+            except HistoryWriteError as exc:
+                log.error(_HISTORY_STOP, exc)
+                stats["errors"] += 1
+                aborted = True
+                history_failed = True
+                break
             except PermissionError as exc:
                 reason = _permission_reason(exc)
                 log.warning("folder - %s: %s", reason, folder.name)
@@ -1194,7 +1366,14 @@ def _organize(cfg, base, dry_run, history):
                 if stats["errors"] <= 20:
                     log.error("failed on folder %s: %s", folder.name, exc)
 
-    write_history_entries(base, history)
+    if not history_failed:
+        try:
+            write_history_entries(base, history)
+        except HistoryWriteError as exc:
+            log.error(_HISTORY_STOP, exc)
+            stats["errors"] += 1
+            aborted = True
+            history_failed = True
     stats["aborted"] = aborted
 
     if moved_by_folder:
@@ -1290,11 +1469,14 @@ def read_history(base):
     entries = []
     DAMAGED_LINES[0] = 0
     if hist.exists():
-        for line in hist.read_text(encoding="utf-8").splitlines():
+        for line in hist.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
             try:
-                entries.append(json.loads(line))
+                entry = json.loads(line)
+                if (not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) for k in ("run", "src", "dst"))):
+                    raise ValueError("not a history record")
+                entries.append(entry)
             except ValueError:
                 DAMAGED_LINES[0] += 1
                 log.warning("ignoring a damaged line in %s", hist.name)
@@ -1572,6 +1754,16 @@ def check_safe(base, recursive, force):
     elif base == Path("/") or any(_inside(base, Path(d)) for d in SYSTEM_DIRS_POSIX):
         sys.exit(f"Refusing to organize a system location: {base}")
 
+    # Hard stop: Organizer's own program folder and the folder with your settings and history
+    own = SCRIPT_DIR.resolve()
+    full_install = any((own / name).exists() for name in
+                       ("app_backend.py", "manage_folders.py", "repair.py", "setup_windows.py", "presets"))
+    for label, folder in (("Organizer's own program folder", own),
+                          ("the folder where Organizer keeps your settings and history", data_dir().resolve())):
+        # a lone organizer.py copied into a messy folder may still tidy that folder (the old way of using it)
+        if _inside(base, folder) and not (folder == own and base == own and not full_install):
+            sys.exit(f"Refusing to organize {label}: {base}\nChoose the folder you want to tidy instead "
+                     f"(for example Downloads) with  -s \"folder\".")
     if force:
         return
     # Soft stops: allowed with --force
@@ -1766,7 +1958,7 @@ def record_run(base, stats, mode, status="ok"):
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
         if path.stat().st_size > 400_000:                      # keep the file small
-            lines = path.read_text(encoding="utf-8").splitlines()[-1000:]
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-1000:]
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except OSError:
         pass
@@ -1778,14 +1970,16 @@ def read_ledger():
     if path is None or not path.exists():
         return entries
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return entries
     for line in text.splitlines():
         try:
-            entries.append(json.loads(line))
+            entry = json.loads(line)
         except ValueError:
             continue
+        if isinstance(entry, dict):
+            entries.append(entry)
     return entries
 
 
@@ -1825,7 +2019,7 @@ def get_pause():
     if path is None or not path.exists():
         return None
     try:
-        until = json.loads(path.read_text(encoding="utf-8"))["until"]
+        until = json.loads(path.read_text(encoding="utf-8", errors="replace"))["until"]
         if until == "forever":
             return "forever"
         ends = datetime.fromisoformat(until)
@@ -2337,6 +2531,12 @@ def parse_args():
     return p.parse_args()
 
 
+class _QuietRotatingHandler(logging.handlers.RotatingFileHandler):
+    """A log file that cannot be written (disk full, locked) must never turn into pages of error text."""
+    def handleError(self, record):
+        pass
+
+
 class _SafeText(logging.Filter):
     """File names with undecodable bytes must never break a log line."""
     def filter(self, record):
@@ -2362,7 +2562,7 @@ def setup_logging(verbose, log_file):
     folder = history_dir()
     if folder is not None:
         try:
-            handlers.append(logging.handlers.RotatingFileHandler(
+            handlers.append(_QuietRotatingHandler(
                 folder / "organizer.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"))
         except OSError as exc:                      # log file locked or not ours: carry on without it
             print(f"note: could not open the log file ({exc}); continuing without it", file=sys.stderr)
@@ -2512,6 +2712,8 @@ def confirm_all(prepared, args):
 def main():
     args = parse_args()
     setup_logging(args.verbose, args.log_file)
+    if args.source is not None and not args.source.strip():
+        sys.exit("The folder name after -s is empty. Give the folder you want to tidy, for example -s \"D:\\Downloads\".")
     if args.source and args.source.endswith('"'):
         # Windows quirk: -s "D:\" reaches us as  D:"  (backslash + quote); restore the folder
         args.source = args.source.rstrip('"') + "\\"

@@ -1,5 +1,5 @@
 """
-Organizer 2.8 - app_window.py: the desktop window (started by organizer_app.py / app.bat).
+Organizer 2.9 - app_window.py: the desktop window (started by organizer_app.py / app.bat).
 
 Tabs: Organize (preview, then organize), History (undo / restore), My Rules (sorting rules, topics, ignore list,
 watched folders), Dashboard (health, space, duplicates, pause), Settings (ways of organizing, options, sharing).
@@ -25,7 +25,8 @@ try:                                       # optional: the tray icon
 except Exception:                          # not installed: the app simply works as a normal window
     HAVE_TRAY = False
 
-TITLE = "Organizer 2.8"
+TITLE = "Organizer 2.9"
+MAX_ROWS = 3000        # lists never show more rows than this (a big folder would make the window crawl)
 SUBFOLDER_CHOICES = [("extension", "by file type (PDF, JPG...)"), ("year", "by year"), ("month", "by month"),
                      ("year-month", "by year, then month"), ("first-letter", "by first letter"),
                      ("size", "by size"), ("topic", "by topic words")]
@@ -94,6 +95,45 @@ class RuleDialog(tk.Toplevel):
         self.destroy()
 
 
+class FirstRunDialog(tk.Toplevel):
+    """The welcome window: pick a way of organizing (and whether to tidy Downloads)."""
+
+    def __init__(self, parent, presets, downloads_exists):
+        super().__init__(parent)
+        self.presets, self.result = presets, None
+        self.title("Welcome to Organizer")
+        self.resizable(False, False)
+        self.transient(parent)
+        frame = ttk.Frame(self, padding=14)
+        frame.grid()
+        ttk.Label(frame, text="How do you like your files organized?", font=("Segoe UI", 11, "bold")).grid(row=0, column=0, sticky="w")
+        ttk.Label(frame, text="You can change this any time in Settings.").grid(row=1, column=0, sticky="w", pady=(0, 8))
+        self.combo = ttk.Combobox(frame, values=[p["name"] for p in presets], state="readonly", width=38)
+        self.combo.set(presets[0]["name"])
+        self.combo.grid(row=2, column=0, sticky="w")
+        self.combo.bind("<<ComboboxSelected>>", lambda e: self.show())
+        self.desc = tk.StringVar()
+        ttk.Label(frame, textvariable=self.desc, wraplength=440).grid(row=3, column=0, sticky="w", pady=8)
+        self.downloads = tk.BooleanVar(value=downloads_exists)
+        if downloads_exists:
+            ttk.Checkbutton(frame, text="Keep my Downloads folder tidy", variable=self.downloads).grid(row=4, column=0, sticky="w")
+        ttk.Button(frame, text="Start", command=self.finish).grid(row=5, column=0, sticky="e", pady=(10, 0))
+        self.protocol("WM_DELETE_WINDOW", self.finish)
+        self.show()
+        self.grab_set()
+
+    def chosen(self):
+        name = self.combo.get()
+        return next((p for p in self.presets if p["name"] == name), self.presets[0])
+
+    def show(self):
+        self.desc.set(self.chosen()["description"])
+
+    def finish(self):
+        self.result = (self.chosen()["key"], bool(self.downloads.get()))
+        self.destroy()
+
+
 class App:
     def __init__(self, start_hidden=False):
         self.backend = ab.Backend()
@@ -108,6 +148,9 @@ class App:
             if theme in style.theme_names():
                 style.theme_use(theme)
                 break
+        style.configure("TNotebook.Tab", padding=(14, 7))
+        style.configure("TButton", padding=(10, 5))
+        style.configure("Accent.TButton", padding=(14, 7), font=("Segoe UI", 10, "bold"))
         self.q = queue.Queue()
         self.watch_combos = []
         self.tray = None
@@ -120,6 +163,7 @@ class App:
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(250, self._poll)
+        self.root.after(350, self.check_settings_on_start)
         if self.backend.first_run and not settings.get("first_run_done"):
             self.root.after(400, self.first_run_wizard)
         self._start_tray()
@@ -131,16 +175,42 @@ class App:
     def _poll(self):
         try:
             while True:
-                self.q.get_nowait()()
+                job = self.q.get_nowait()
+                try:
+                    job()
+                except Exception as exc:                 # one failing job must never stop the window from updating
+                    self.show_error(exc)
         except queue.Empty:
             pass
         self.root.after(250, self._poll)
 
-    def bg(self, work, done, message="Working..."):
+    def _blocked(self):
+        """True (and a note in the status bar) while a change is still running, so nothing starts twice."""
+        if self._busy > 0:
+            self.status.set("Still working - please wait a moment.")
+            return True
+        return False
+
+    def stop_clicked(self):
+        self.backend.request_stop()
+        self.status.set("Stopping after the current file... (what was moved can still be undone)")
+
+    def _watch_progress(self, total):
+        """While a real run is going, show how many files are done."""
+        if self._busy <= 0 or not self.backend.progress().get("active"):
+            return
+        moved = self.backend.progress().get("moved", 0)
+        self.status.set(f"Organizing... {moved} of {total}" if total else f"Organizing... {moved} moved")
+        self.root.after(300, lambda: self._watch_progress(total))
+
+    def bg(self, work, done, message="Working...", stoppable=False, total=0):
         """Run work() off the screen thread; done(result, error) runs back on the screen thread."""
         self._busy += 1
         self.status.set(message)
         self.progress.start(12)
+        if stoppable:
+            self.stop_btn.configure(state="normal")
+            self.root.after(300, lambda: self._watch_progress(total))
 
         def runner():
             result = error = None
@@ -157,6 +227,7 @@ class App:
         self._busy -= 1
         if self._busy <= 0:
             self.progress.stop()
+            self.stop_btn.configure(state="disabled")
         try:
             done(result, error)
         except Exception as exc:
@@ -171,7 +242,7 @@ class App:
         self.status.set("Stopped.")
 
     def folder(self):
-        return self.folder_var.get().strip()
+        return ab.Backend.clean_folder(self.folder_var.get())
 
     def remember_folder(self):
         self.backend.set_app_settings(last_folder=self.folder())
@@ -192,7 +263,11 @@ class App:
         ttk.Label(bar, text="Folder:").grid(row=0, column=0, padx=(0, 6))
         ttk.Entry(bar, textvariable=self.folder_var, width=60).grid(row=0, column=1, sticky="ew")
         ttk.Button(bar, text="Browse...", command=self.browse).grid(row=0, column=2, padx=6)
-        combo = ttk.Combobox(bar, values=self.backend.get_watch(), width=26, state="readonly")
+        try:
+            watched = self.backend.get_watch()
+        except ab.BackendError:                           # damaged settings: the window must still open (and offer a reset)
+            watched = []
+        combo = ttk.Combobox(bar, values=watched, width=26, state="readonly")
         combo.grid(row=0, column=3)
         combo.bind("<<ComboboxSelected>>", lambda e, c=combo: self.folder_var.set(c.get()))
         self.watch_combos.append(combo)
@@ -211,29 +286,182 @@ class App:
         top.pack(fill="both", expand=True)
         self.notebook = ttk.Notebook(top)
         self.notebook.pack(fill="both", expand=True, padx=8, pady=(8, 0))
-        tabs = [("Organize", self._tab_organize), ("History", self._tab_history), ("My Rules", self._tab_rules),
-                ("Dashboard", self._tab_dashboard), ("Settings", self._tab_settings)]
+        tabs = [("Home", self._tab_home), ("Organize", self._tab_organize), ("History", self._tab_history),
+                ("My Rules", self._tab_rules), ("Dashboard", self._tab_dashboard),
+                ("Setup and Repair", self._tab_setup), ("Settings", self._tab_settings)]
         bottom = ttk.Frame(self.root)
         bottom.pack(fill="x", padx=8, pady=6)
         ttk.Label(bottom, textvariable=self.status).pack(side="left")
+        self.stop_btn = ttk.Button(bottom, text="Stop", command=self.stop_clicked, state="disabled")
+        self.stop_btn.pack(side="right", padx=(6, 0))
         self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=140)
         self.progress.pack(side="right")
+        self.tab_titles, self.tab_frames = [], {}
         for title, builder in tabs:
-            frame = ttk.Frame(self.notebook, padding=10)
+            frame = ttk.Frame(self.notebook, padding=12)
             self.notebook.add(frame, text=title)
+            self.tab_titles.append(title)
+            self.tab_frames[title] = frame
             builder(frame)
         self.notebook.bind("<<NotebookTabChanged>>", self._tab_changed)
 
+    def goto(self, title):
+        """Show one tab by its name."""
+        self.notebook.select(self.tab_frames[title])
+        self._tab_changed()
+
     def _tab_changed(self, _event=None):
-        index = self.notebook.index(self.notebook.select())
-        if index == 1:
-            self.refresh_history()
-        elif index == 2:
-            self.refresh_rules()
-        elif index == 3:
-            self.refresh_dashboard()
-        elif index == 4:
-            self.refresh_settings()
+        try:
+            title = self.tab_titles[self.notebook.index(self.notebook.select())]
+        except (IndexError, TypeError):
+            return
+        refresh = {"Home": self.refresh_home, "History": self.refresh_history, "My Rules": self.refresh_rules,
+                   "Dashboard": self.refresh_dashboard, "Setup and Repair": self.refresh_setup,
+                   "Settings": self.refresh_settings}.get(title)
+        if refresh:
+            refresh()
+
+    # ---------------------------------------------------------------- Home tab
+    def _tab_home(self, tab):
+        ttk.Label(tab, text="Welcome to Organizer", font=("Segoe UI", 18, "bold")).pack(anchor="w")
+        ttk.Label(tab, text="Keep your folders tidy. Preview first, and undo any time.").pack(anchor="w", pady=(0, 12))
+        card = ttk.LabelFrame(tab, text="At a glance", padding=12)
+        card.pack(fill="x")
+        self.home_vars = {key: tk.StringVar(value="...") for key in ("auto", "last", "week", "watch", "way")}
+        for row, (key, label) in enumerate((("auto", "Automatic tidying"), ("last", "Last run"),
+                                            ("week", "Files moved this week"), ("watch", "Watched folders"),
+                                            ("way", "Way of organizing"))):
+            ttk.Label(card, text=label + ":", width=24).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Label(card, textvariable=self.home_vars[key]).grid(row=row, column=1, sticky="w", pady=2)
+        self.home_tip = tk.StringVar()
+        ttk.Label(tab, textvariable=self.home_tip, wraplength=860).pack(anchor="w", pady=10)
+        buttons = ttk.Frame(tab)
+        buttons.pack(anchor="w", pady=6)
+        ttk.Button(buttons, text="Tidy a folder...", style="Accent.TButton",
+                   command=lambda: self.goto("Organize")).grid(row=0, column=0, padx=(0, 8))
+        ttk.Button(buttons, text="Undo the last run", command=lambda: self.goto("History")).grid(row=0, column=1, padx=8)
+        ttk.Button(buttons, text="Setup and repair", command=lambda: self.goto("Setup and Repair")).grid(row=0, column=2, padx=8)
+
+    def refresh_home(self):
+        self.bg(self.backend.home_summary, self._home_done, "Looking at your setup...")
+
+    def _home_done(self, info, error):
+        if error:
+            return self.show_error(error)
+        if info["paused"]:
+            auto = f"Paused {info['paused']}"
+        elif info["task"]:
+            auto = "On (Windows background task)"
+        elif info["auto_in_app"]:
+            auto = "On while this window is open"
+        else:
+            auto = "Off" + (" - turn it on in Setup and Repair" if info["windows"] else "")
+        last = info["last"]
+        last_text = "No runs yet" if not last else (
+            f"{str(last.get('time', ''))[:16].replace('T', ' ')} - {last.get('moved', 0)} moved ({last.get('status', '')})")
+        self.home_vars["auto"].set(auto)
+        self.home_vars["last"].set(last_text)
+        self.home_vars["week"].set(str(info["moved_week"]))
+        self.home_vars["watch"].set(str(info["watched"]))
+        self.home_vars["way"].set(info["preset"] + ("  (with your changes)" if info["customized"] else ""))
+        self.home_tip.set("Tip: add a folder under My Rules, then Watched folders, to let Organizer keep it tidy for you."
+                          if info["watched"] == 0 else "")
+        self.status.set("Ready.")
+
+    # ---------------------------------------------------------------- Setup and Repair tab
+    def _tab_setup(self, tab):
+        bg = ttk.LabelFrame(tab, text="Automatic tidying in the background (Windows)", padding=10)
+        bg.pack(fill="x")
+        self.setup_task = tk.StringVar()
+        ttk.Label(bg, textvariable=self.setup_task).grid(row=0, column=0, columnspan=4, sticky="w")
+        ttk.Label(bg, text="Run every").grid(row=1, column=0, sticky="w", pady=4)
+        self.setup_minutes = tk.StringVar(value="30")
+        ttk.Entry(bg, textvariable=self.setup_minutes, width=6).grid(row=1, column=1, padx=4, sticky="w")
+        ttk.Label(bg, text="minutes (5 to 1440)").grid(row=1, column=2, sticky="w")
+        ttk.Button(bg, text="Turn on", style="Accent.TButton", command=self.setup_install).grid(row=2, column=0, pady=4, sticky="w")
+        ttk.Button(bg, text="Turn off", command=self.setup_remove).grid(row=2, column=1, padx=4, sticky="w")
+        menu = ttk.LabelFrame(tab, text="Right-click menu and shortcuts", padding=10)
+        menu.pack(fill="x", pady=8)
+        self.setup_menu = tk.StringVar()
+        ttk.Label(menu, textvariable=self.setup_menu).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Button(menu, text="Add 'Organize this folder' to right-click", command=self.menu_add).grid(row=1, column=0, pady=4, sticky="w")
+        ttk.Button(menu, text="Remove it", command=self.menu_remove).grid(row=1, column=1, padx=4, sticky="w")
+        ttk.Button(menu, text="Create a desktop shortcut", command=self.shortcut_create).grid(row=1, column=2, padx=4, sticky="w")
+        fix = ttk.LabelFrame(tab, text="Check and repair", padding=10)
+        fix.pack(fill="both", expand=True)
+        bar = ttk.Frame(fix)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Check for problems", command=self.repair_check).pack(side="left")
+        ttk.Button(bar, text="Fix problems...", command=self.repair_fix).pack(side="left", padx=6)
+        ttk.Button(bar, text="Save a support report", command=self.repair_report).pack(side="left")
+        self.repair_box = tk.Text(fix, height=10, wrap="word", font=("Consolas", 10))
+        self.repair_box.pack(fill="both", expand=True, pady=(6, 0))
+
+    def refresh_setup(self):
+        self.bg(self.backend.setup_status, self._setup_done, "Looking at your setup...")
+
+    def _setup_done(self, info, error):
+        if error:
+            return self.show_error(error)
+        if not info["windows"]:
+            self.setup_task.set("Background tidying and the right-click menu are Windows features. "
+                                "On this computer use 'Keep my watched folders tidy' in Settings.")
+            self.setup_menu.set("Not available on this computer.")
+        else:
+            self.setup_task.set("The background task is ON." if info["task"] else "The background task is OFF.")
+            self.setup_menu.set("The right-click menu is added." if info["menu"] else "The right-click menu is not added.")
+        self.setup_minutes.set(str(info["minutes"]))
+        self.status.set("Ready.")
+
+    def _setup_action(self, work, ok_text):
+        def done(result, error):
+            if error:
+                return self.show_error(error)
+            self.status.set(ok_text)
+            self.refresh_setup()
+        self.bg(work, done, "Working...")
+
+    def setup_install(self):
+        self._setup_action(lambda: self.backend.install_background(self.setup_minutes.get()), "Background tidying is on.")
+
+    def setup_remove(self):
+        self._setup_action(self.backend.remove_background, "Background tidying is off.")
+
+    def menu_add(self):
+        self._setup_action(self.backend.install_menu, "Right-click menu added.")
+
+    def menu_remove(self):
+        self._setup_action(self.backend.remove_menu, "Right-click menu removed.")
+
+    def shortcut_create(self):
+        self._setup_action(self.backend.create_desktop_shortcut, "Shortcut created on your desktop.")
+
+    def _show_repair(self, text):
+        self.repair_box.delete("1.0", "end")
+        self.repair_box.insert("end", text.strip() or "(nothing to report)")
+
+    def repair_check(self):
+        self.bg(lambda: self.backend.repair(False), lambda r, e: self.show_error(e) if e else self._repair_done(r), "Checking...")
+
+    def _repair_done(self, result):
+        self._show_repair(result[0])
+        self.status.set("No problems found." if not result[1] else "See the list above.")
+
+    def repair_fix(self):
+        if self._blocked():
+            return
+        if not messagebox.askyesno(TITLE, "Fix the problems found? Backups are made first and your organized files "
+                                          "are never touched."):
+            return
+        self.bg(lambda: self.backend.repair(True), lambda r, e: self.show_error(e) if e else self._repair_done(r), "Fixing...")
+
+    def repair_report(self):
+        def shown(path, error):
+            if error:
+                return self.show_error(error)
+            self._show_repair(f"Report saved here:\n{path}\n\nSend this file when you ask for help.")
+            self.status.set("Report saved.")
+        self.bg(self.backend.support_report, shown, "Writing the report...")
 
     # ---------------------------------------------------------------- Organize tab
     def _tab_organize(self, tab):
@@ -244,7 +472,7 @@ class App:
         self.recursive = tk.BooleanVar(value=False)
         ttk.Checkbutton(options, text="Include files from the last 30 seconds", variable=self.include_new).pack(side="left")
         ttk.Checkbutton(options, text="Include sub-folders", variable=self.recursive).pack(side="left", padx=12)
-        ttk.Button(options, text="Organize now", command=self.organize_clicked).pack(side="right")
+        ttk.Button(options, text="Organize now", style="Accent.TButton", command=self.organize_clicked).pack(side="right")
         ttk.Button(options, text="Preview (moves nothing)", command=self.preview_clicked).pack(side="right", padx=6)
         self.plan_tree = self._tree(tab, ("File", "Goes to", "Because of rule"), (330, 380, 200))
         self.plan_note = tk.StringVar(value="Press Preview to see what would happen. Nothing moves until you press Organize now.")
@@ -269,6 +497,8 @@ class App:
         return dict(include_new=bool(self.include_new.get()), recursive=True if self.recursive.get() else None)
 
     def preview_clicked(self, force=False):
+        if self._blocked():
+            return
         self.remember_folder()
         self.bg(lambda: self.backend.run(self.folder(), dry_run=True, force=force, **self._run_args()),
                 lambda r, e: self._preview_done(r, e, force), "Looking at the folder...")
@@ -276,9 +506,10 @@ class App:
     def _preview_done(self, result, error, forced=False):
         if error:
             return self._maybe_force(error, lambda: self.preview_clicked(force=True), forced)
-        self.fill(self.plan_tree, [(p["name"], p["dest"], p["rule"]) for p in result["plan"]])
+        self.fill(self.plan_tree, [(p["name"], p["dest"], p["rule"]) for p in result["plan"][:MAX_ROWS]])
         n = len(result["plan"])
-        self.plan_note.set(f"{n} file(s) would be moved. Nothing has been changed yet." if n else
+        more = f" (the list shows the first {MAX_ROWS})" if n > MAX_ROWS else ""
+        self.plan_note.set(f"{n} file(s) would be moved{more}. Nothing has been changed yet." if n else
                            "Nothing to organize right now (files may be too new, ignored, or already in place).")
         self.status.set("Preview ready.")
 
@@ -291,13 +522,15 @@ class App:
         self.show_error(error)
 
     def organize_clicked(self, force=False):
+        if self._blocked():
+            return
         self.remember_folder()
 
         def after_preview(result, error):
             if error:
                 return self._maybe_force(error, lambda: self.organize_clicked(force=True), force)
             n = len(result["plan"])
-            self.fill(self.plan_tree, [(p["name"], p["dest"], p["rule"]) for p in result["plan"]])
+            self.fill(self.plan_tree, [(p["name"], p["dest"], p["rule"]) for p in result["plan"][:MAX_ROWS]])
             if not n:
                 self.plan_note.set("Nothing to organize right now.")
                 self.status.set("Nothing to do.")
@@ -306,7 +539,7 @@ class App:
                 self.status.set("Cancelled.")
                 return
             self.bg(lambda: self.backend.run(self.folder(), dry_run=False, force=force, **self._run_args()),
-                    self._organize_done, "Organizing...")
+                    self._organize_done, "Organizing...", stoppable=True, total=n)
         self.bg(lambda: self.backend.run(self.folder(), dry_run=True, force=force, **self._run_args()), after_preview,
                 "Checking first...")
 
@@ -322,6 +555,8 @@ class App:
         self.status.set("Done.")
 
     def undo_last(self):
+        if self._blocked():
+            return
         if not messagebox.askyesno(TITLE, "Undo the last organizing run in this folder?"):
             return
         self.bg(lambda: self.backend.undo(self.folder()), lambda r, e: self.show_error(e) if e else
@@ -365,10 +600,13 @@ class App:
                 lambda rows, e: self.show_error(e) if e else self._show_items(rows), "Loading files...")
 
     def _show_items(self, rows):
+        rows = rows[:MAX_ROWS]
         self.fill(self.items_tree, [(r["name"], r["from"], r["to"]) for r in rows], iids=[f"i{n}" for n in range(len(rows))])
         self._item_names = {f"i{n}": r["name"] for n, r in enumerate(rows)}
 
     def undo_selected_run(self):
+        if self._blocked():
+            return
         run = self._selected_run()
         if run is None:
             return messagebox.showinfo(TITLE, "Select a run first.")
@@ -379,6 +617,8 @@ class App:
                 "Undoing...")
 
     def restore_selected(self):
+        if self._blocked():
+            return
         names = [getattr(self, "_item_names", {}).get(i) for i in self.items_tree.selection()]
         names = [n for n in names if n]
         if not names:
@@ -440,7 +680,7 @@ class App:
         if not sel:
             messagebox.showinfo(TITLE, "Select a rule first.")
             return None
-        return self.rules_tree.get_children().index(sel[0]) if hasattr(self.rules_tree.get_children(), "index") else 0
+        return list(self.rules_tree.get_children()).index(sel[0])
 
     def _rule_action(self, fn):
         try:
@@ -609,6 +849,8 @@ class App:
         self._report_job(lambda: self.backend.duplicates_text(self.folder()), "Looking for duplicates...")
 
     def dash_aside(self):
+        if self._blocked():
+            return
         if messagebox.askyesno(TITLE, "Move extra copies of identical files into a _Duplicates folder?\n"
                                       "One copy of each stays where it is. Nothing is deleted."):
             self._report_job(lambda: self.backend.set_aside_duplicates(self.folder()), "Setting duplicates aside...")
@@ -766,24 +1008,36 @@ class App:
         except OSError as exc:
             messagebox.showwarning(TITLE, str(exc))
 
+    def check_settings_on_start(self):
+        """A settings file that was edited by hand and is now wrong: explain, and offer a fresh start."""
+        try:
+            self.backend.load_config()
+        except ab.BackendError as exc:
+            if exc.kind == "damaged" and messagebox.askyesno(
+                    TITLE, f"Your settings file has a problem:\n\n{exc}\n\nStart fresh with the Standard way of "
+                           f"organizing? (A backup of your file is kept.)"):
+                try:
+                    self.backend.reset_damaged()
+                    self.status.set("Settings reset to Standard (backup kept).")
+                    self.refresh_settings()
+                except ab.BackendError as again:
+                    self.show_error(again)
+            elif exc.kind != "damaged":
+                self.show_error(exc)
+
     # ---------------------------------------------------------------- first run
     def first_run_wizard(self):
-        names = [p["name"] for p in self.backend.list_presets()]
-        text = ("Welcome! Pick how you like your files organized. You can change this any time in Settings.\n\n"
-                + "\n".join(f"{i + 1}. {p['name']}: {p['description']}" for i, p in enumerate(self.backend.list_presets()))
-                + "\n\nType the number (1 = Standard).")
-        answer = simpledialog.askstring(TITLE, text, initialvalue="1")
-        try:
-            chosen = self.backend.list_presets()[int(answer) - 1] if answer else None
-        except (ValueError, IndexError):
-            chosen = None
-        if chosen and chosen["key"] != "standard":
+        presets = self.backend.list_presets()
+        downloads = Path.home() / "Downloads"
+        dialog = FirstRunDialog(self.root, presets, downloads.is_dir())
+        self.root.wait_window(dialog)
+        key, watch_downloads = dialog.result or ("standard", False)
+        if key != "standard":
             try:
-                self.backend.apply_preset(chosen["key"])
+                self.backend.apply_preset(key)
             except ab.BackendError as exc:
                 self.show_error(exc)
-        downloads = Path.home() / "Downloads"
-        if downloads.is_dir() and messagebox.askyesno(TITLE, f"Keep your Downloads folder tidy?\n{downloads}"):
+        if watch_downloads and downloads.is_dir():
             try:
                 self.backend.add_watch(str(downloads))
             except ab.BackendError:
@@ -818,6 +1072,8 @@ class App:
         self.root.lift()
 
     def tray_organize(self):
+        if self._blocked():
+            return
         self.bg(lambda: self.backend.run_all(dry_run=False), self._tray_done, "Organizing watched folders...")
 
     def _tray_done(self, results, error):
@@ -838,6 +1094,9 @@ class App:
 
     def _auto_tick(self):
         self._auto_job = None
+        if self._busy > 0:                                   # something is running: try again next time
+            self._schedule_auto()
+            return
         self.bg(lambda: self.backend.run_all(dry_run=False, scheduled=True), self._tray_done, "Tidying watched folders...")
         self._schedule_auto()
 

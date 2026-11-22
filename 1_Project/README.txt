@@ -1,7 +1,19 @@
-ORGANIZER 2.8 - quick guide
+ORGANIZER 2.9 - quick guide
 ===========================
 
-NEW IN 2.8: THE DESKTOP APP
+NEW IN 2.9: A COMPLETE INTERFACE (no black console window needed)
+---------------------------------------------------------------
+Open Organizer by double-clicking Organizer.vbs (or app.bat): no black window appears. Organizer.pyw does the same.
+  Home              what is going on at a glance (automatic tidying, last run, files moved this week) + big buttons
+  Organize          preview, then organize; a Stop button and a live 'x of y' counter; one-click undo
+  Setup and Repair  turn background tidying on/off (every 5-1440 minutes), add/remove the right-click menu,
+                    create a desktop shortcut, check/fix problems, save a support report - all without install.bat
+The older .bat helpers still work, but you no longer need them.
+Stop is safe: what was moved stays moved and can be undone. The new screens have not yet been seen on a real
+Windows screen - if anything looks wrong, run selftest.bat and send what it prints.
+
+
+NEW IN 2.8 / 2.8.1: THE DESKTOP APP
 ---------------------------
 Double-click app.bat. You get a window with five tabs:
   Organize   pick a folder, press Preview to see what would move, then Organize now (with one-click undo).

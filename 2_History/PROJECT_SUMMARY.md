@@ -1,4 +1,4 @@
-# Organizer - project summary (current version: 2.8)
+# Organizer - project summary (current version: 2.9)
 
 Use this as the knowledge/instructions document for the Claude Project. It says what the project is,
 what exists, how it works, what was tested, what is NOT proven, and what is planned.
@@ -15,7 +15,7 @@ in simulation and need a first real run. He prefers short answers when tokens ar
 files (always a zip plus key files), and low-risk behaviour that needs little experimenting.
 
 ## 2. The deliverable
-`Organizer_2.8.zip` -> unzip to a permanent folder (e.g. D:\Organizer_2.8). Layout: `1_Project` (program files; run `install.bat` there), `2_History` (CHANGELOG, TEST_RESULTS, this summary), `3_Possible_Updates` (UPDATES_PLAN, TODO).
+`Organizer_2.9.zip` -> unzip to a permanent folder (e.g. D:\Organizer). Layout: `1_Project` (program files; run `install.bat` there), `2_History` (CHANGELOG, TEST_RESULTS, this summary), `3_Possible_Updates` (UPDATES_PLAN, TODO).
 
 | File | Purpose |
 |---|---|
@@ -30,7 +30,7 @@ files (always a zip plus key files), and low-risk behaviour that needs little ex
 | organizer_app.py | the desktop window + tray icon (app.bat) |
 | app_backend.py | all the logic behind the window (no screen needed, fully tested) |
 | presets/*.json | 7 ready-made ways of organizing |
-| app.bat build_exe.bat | start the app / build dist\Organizer\Organizer.exe |
+| Organizer.vbs Organizer.pyw app.bat build_exe.bat selftest.bat | start the app / build dist\Organizer\Organizer.exe |
 
 First steps on the real PC: `install.bat`, then `doctor.bat`; if anything shows [X], run `repair.bat`,
 and if still stuck use repair.bat option 5 (support report) and send the report.
@@ -63,6 +63,8 @@ and if still stuck use repair.bat option 5 (support report) and send the report.
   crash/kill/Ctrl+C can still be undone.
 - **2.7.1 (test-driven fixes)**: crash lock freed by process check; undo record written BEFORE each move; slow-regex guard; future-dated files organized; long-name clash shortened; odd names safe in the log; vanished files skipped; permission errors worded correctly; damaged history warning; `~$*` ignored; Makefile sorted; many new types + Firmware folder; dotless extensions fixed; rule destinations must stay inside the folder (`allow_outside` to override); read-only Organizer folder stops clearly; undo/--clean-empty remove empty folders; logging never fatal.
 - **2.8 (desktop app)**: window with tabs Organize / History / My Rules / Dashboard / Settings; tray icon when `pystray` + `pillow` are installed; presets (Standard, Standard + year folders, Student, Office / Work, Photographer, Embedded engineer, Minimal); per-user data folder (`%APPDATA%\Organizer`: organizer_config.json, history/, app_settings.json) so many users can share one install; export/import settings; start-with-Windows (a .vbs in the Startup folder); optional background tidy timer; `build_exe.bat` (PyInstaller, onedir). Rules in the editor can only point inside the organized folder. One setup for everything: settings and history live in the user's data folder (`%APPDATA%\\Organizer`; override with `ORGANIZER_HOME`; `portable.txt` or `ORGANIZER_PORTABLE=1` = old layout next to the program); the app, command line, folders.bat, repair and the scheduled task all use it. Launcher: `organizer_app.py` (`--selftest`, crash file `startup_error.txt`, one-copy lock `app.lock`) starts `app_window.py`.
+- **2.8.1 (fixes)**: pasted folder paths with quotes / %VARIABLES% work; window keeps updating after a failed job; no double runs; lists capped at 3000 rows; read-only self-test; welcome window; Organizer refuses to organize its own folder; slow patterns stopped in the window too; every setting type-checked with a clear message; atomic one-copy lock. Version rule: small fixes = 2.8.1, 2.8.2 ...; a whole new feature = 2.9.
+- **2.9 (interface)**: Home screen, Setup and Repair tab (background task with interval, right-click menu, desktop shortcut, check / fix / support report - all via app_backend methods that call setup_windows / repair in-process), Stop button + live progress (engine `STOP` event checked per file), console-free launchers, roomier look. Naming rule: small fixes = 2.9.1, 2.9.2 ...; a whole new feature = 3.0.
 
 ## 4. Key settings (organizer_config.json)
 source "." (the folder you run from) | recursive false | min_age_seconds 30 | schedule_minutes 30 | subfolders [] |
@@ -114,6 +116,10 @@ need a "(1)" rename, non-UTF-8 names, permission-denied files/folders, read-only
 **2.7.1 re-test**: 450+ extra tests (simple/medium/hard, incl. random chaos folders, kills, parallel runs, 20k files) all pass or are explained test mistakes; see 2_History/TEST_RESULTS.md. Windows-only items above are STILL not proven.
 
 **2.8 testing**: app_backend.py has 38 automated tests (every preset, rules editor and its error messages, history/undo, two-user isolation, import/export, pause, dashboard). The window code was clicked through with a fake Tkinter (49 checks) because the sandbox has no screen. NOT proven: the real window on Windows (layout, fonts, sizes), the real tray icon, `start with Windows`, and the built .exe.
+
+**2.8.1 testing**: four heavy rounds on the finished code in both layouts (see 2_History/TEST_RESULTS.md): 122 unit tests x3, all older suites (about 1,000 tests), 8,520 random-damage command runs, 270+ random-operation sequences, 30 random hard kills - all pass. Windows-only items remain unproven.
+
+**2.9 testing**: 141 unit tests x3, stop-button stress, random-damage fuzz, random operations, all older suites in both layouts - all pass (see 2_History/TEST_RESULTS.md). The new screens and the real Windows calls behind them are not yet proven on a real PC.
 
 ## 8. Known limitations
 Automatic task only runs while the user is logged on. "Old file" ages use modified/arrival time. Moving a project

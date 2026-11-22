@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Organizer 2.8 - repair tool  (double-click repair.bat)
+Organizer 2.9 - repair tool  (double-click repair.bat)
 
 Looks for everything that commonly goes wrong and fixes what it safely can. Whatever it
 changes is backed up first (history\\backups), and it never touches your organized files.
@@ -744,7 +744,7 @@ def build_report():
 
 
 def cmd_report():
-    path = HERE / "Organizer-report.txt"
+    path = data_dir() / "Organizer-report.txt"
     path.write_text(build_report(), encoding="utf-8")
     print(f"Saved {path}")
     print("It contains your settings, folder names and recent log lines (your user name is hidden).")
@@ -756,7 +756,7 @@ def cmd_report():
 # Menu and command line
 # --------------------------------------------------------------------------- #
 def menu():
-    print("=== Organizer 2.8 - repair ===")
+    print("=== Organizer 2.9 - repair ===")
     while True:
         print("""
  1) Check and repair everything (recommended)
