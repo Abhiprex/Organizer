@@ -1,5 +1,18 @@
-ORGANIZER 2.9 - quick guide
+ORGANIZER 3.0 - quick guide
 ===========================
+
+NEW IN 3.0: SCAN - SEE WHAT WILL BE ORGANIZED
+--------------------------------------------
+On the Organize tab press 'Scan (moves nothing)'. Organizer looks at the folder and shows:
+  - a summary: how many items, how many would be organized (and their size), how many stay as they are and why
+    (too new, hidden, partial download, ignored, already organized)
+  - Overview: the files grouped by where they would go (Documents, Images, ...), with sizes, plus a 'Not touched'
+    section listing what stays and the reason
+  - All files: the full list with the destination folder of each
+Nothing is moved and nothing is recorded. What the scan promises is what 'Organize now' then does.
+Also new: the Settings and Setup tabs scroll on small screens, the watched-folder drop-down is filled on every tab,
+and 'files moved this week' no longer counts runs you undid.
+
 
 NEW IN 2.9: A COMPLETE INTERFACE (no black console window needed)
 ---------------------------------------------------------------

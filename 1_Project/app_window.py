@@ -1,5 +1,5 @@
 """
-Organizer 2.9 - app_window.py: the desktop window (started by organizer_app.py / app.bat).
+Organizer 3.0.1 - app_window.py: the desktop window (started by organizer_app.py / app.bat).
 
 Tabs: Organize (preview, then organize), History (undo / restore), My Rules (sorting rules, topics, ignore list,
 watched folders), Dashboard (health, space, duplicates, pause), Settings (ways of organizing, options, sharing).
@@ -25,7 +25,7 @@ try:                                       # optional: the tray icon
 except Exception:                          # not installed: the app simply works as a normal window
     HAVE_TRAY = False
 
-TITLE = "Organizer 2.9"
+TITLE = "Organizer 3.0.1"
 MAX_ROWS = 3000        # lists never show more rows than this (a big folder would make the window crawl)
 SUBFOLDER_CHOICES = [("extension", "by file type (PDF, JPG...)"), ("year", "by year"), ("month", "by month"),
                      ("year-month", "by year, then month"), ("first-letter", "by first letter"),
@@ -95,6 +95,28 @@ class RuleDialog(tk.Toplevel):
         self.destroy()
 
 
+class ScrollFrame(ttk.Frame):
+    """A tab that scrolls when the window is too small to show everything (small laptop screens)."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        background = ttk.Style().lookup("TFrame", "background") or "#f0f0f0"
+        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, background=background)
+        self.bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.bar.set)
+        self.bar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.body = ttk.Frame(self.canvas, padding=12)
+        self._window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        self.body.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._window, width=e.width))
+        for widget in (self.canvas, self.body):
+            widget.bind("<MouseWheel>", self._wheel)
+
+    def _wheel(self, event):
+        self.canvas.yview_scroll(int(-event.delta / 120), "units")
+
+
 class FirstRunDialog(tk.Toplevel):
     """The welcome window: pick a way of organizing (and whether to tidy Downloads)."""
 
@@ -140,9 +162,9 @@ class App:
         self.root = tk.Tk()
         self.root.title(TITLE)
         width = min(1020, max(640, int(self.root.winfo_screenwidth()) - 80))
-        height = min(680, max(480, int(self.root.winfo_screenheight()) - 120))
+        height = min(800, max(520, int(self.root.winfo_screenheight()) - 90))
         self.root.geometry(f"{width}x{height}")
-        self.root.minsize(min(860, width), min(560, height))
+        self.root.minsize(min(860, width), min(600, height))
         style = ttk.Style()
         for theme in ("vista", "clam"):
             if theme in style.theme_names():
@@ -298,10 +320,15 @@ class App:
         self.progress.pack(side="right")
         self.tab_titles, self.tab_frames = [], {}
         for title, builder in tabs:
-            frame = ttk.Frame(self.notebook, padding=12)
-            self.notebook.add(frame, text=title)
+            if title in ("Setup and Repair", "Settings"):
+                holder = ScrollFrame(self.notebook)
+                self.notebook.add(holder, text=title)
+                frame = holder.body
+            else:
+                holder = frame = ttk.Frame(self.notebook, padding=12)
+                self.notebook.add(frame, text=title)
             self.tab_titles.append(title)
-            self.tab_frames[title] = frame
+            self.tab_frames[title] = holder
             builder(frame)
         self.notebook.bind("<<NotebookTabChanged>>", self._tab_changed)
 
@@ -310,11 +337,20 @@ class App:
         self.notebook.select(self.tab_frames[title])
         self._tab_changed()
 
+    def refresh_watch_combos(self):
+        try:
+            watched = self.backend.get_watch()
+        except ab.BackendError:
+            watched = []
+        for combo in self.watch_combos:
+            combo.configure(values=watched)
+
     def _tab_changed(self, _event=None):
         try:
             title = self.tab_titles[self.notebook.index(self.notebook.select())]
         except (IndexError, TypeError):
             return
+        self.refresh_watch_combos()
         refresh = {"Home": self.refresh_home, "History": self.refresh_history, "My Rules": self.refresh_rules,
                    "Dashboard": self.refresh_dashboard, "Setup and Repair": self.refresh_setup,
                    "Settings": self.refresh_settings}.get(title)
@@ -473,12 +509,39 @@ class App:
         ttk.Checkbutton(options, text="Include files from the last 30 seconds", variable=self.include_new).pack(side="left")
         ttk.Checkbutton(options, text="Include sub-folders", variable=self.recursive).pack(side="left", padx=12)
         ttk.Button(options, text="Organize now", style="Accent.TButton", command=self.organize_clicked).pack(side="right")
-        ttk.Button(options, text="Preview (moves nothing)", command=self.preview_clicked).pack(side="right", padx=6)
-        self.plan_tree = self._tree(tab, ("File", "Goes to", "Because of rule"), (330, 380, 200))
-        self.plan_note = tk.StringVar(value="Press Preview to see what would happen. Nothing moves until you press Organize now.")
+        ttk.Button(options, text="Scan (moves nothing)", command=self.scan_clicked).pack(side="right", padx=6)
+        self.scan_summary = tk.StringVar(value="Press Scan to see what Organizer would do. Nothing moves until you press Organize now.")
+        ttk.Label(tab, textvariable=self.scan_summary, wraplength=940, font=("Segoe UI", 10, "bold")).pack(fill="x", pady=(0, 6))
+        self.results = ttk.Notebook(tab)
+        self.results.pack(fill="both", expand=True)
+        self.overview_frame = ttk.Frame(self.results)
+        self.results.add(self.overview_frame, text="Overview")
+        self.scan_tree = self._scan_tree(self.overview_frame)
+        files = ttk.Frame(self.results)
+        self.results.add(files, text="All files")
+        self.plan_tree = self._tree(files, ("File", "Goes to", "Because of rule"), (330, 380, 200))
+        self.plan_note = tk.StringVar(value="")
         ttk.Label(tab, textvariable=self.plan_note, wraplength=900).pack(fill="x", pady=4)
         self.undo_last_btn = ttk.Button(tab, text="Undo the last run in this folder", command=self.undo_last)
         self.undo_last_btn.pack(anchor="e")
+
+    def _scan_tree(self, parent):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        tree = ttk.Treeview(frame, columns=("count", "size", "where"), show="tree headings", height=12)
+        tree.heading("#0", text="What")
+        tree.heading("count", text="Files")
+        tree.heading("size", text="Size")
+        tree.heading("where", text="Goes to  /  why it stays")
+        tree.column("#0", width=330, anchor="w")
+        tree.column("count", width=70, anchor="e")
+        tree.column("size", width=90, anchor="e")
+        tree.column("where", width=420, anchor="w")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        return tree
 
     def _tree(self, parent, columns, widths, height=12):
         frame = ttk.Frame(parent)
@@ -496,17 +559,60 @@ class App:
     def _run_args(self):
         return dict(include_new=bool(self.include_new.get()), recursive=True if self.recursive.get() else None)
 
-    def preview_clicked(self, force=False):
+    def scan_clicked(self, force=False):
         if self._blocked():
             return
         self.remember_folder()
-        self.bg(lambda: self.backend.run(self.folder(), dry_run=True, force=force, **self._run_args()),
-                lambda r, e: self._preview_done(r, e, force), "Looking at the folder...")
+        self.bg(lambda: self.backend.scan(self.folder(), force=force, **self._run_args()),
+                lambda r, e: self._scan_done(r, e, force), "Scanning the folder...")
+
+    preview_clicked = scan_clicked                       # the old name still works
+
+    def _scan_done(self, report, error, forced=False):
+        if error:
+            return self._maybe_force(error, lambda: self.scan_clicked(force=True), forced)
+        size = ab.organizer.human_size
+        n, stay = report["will_move"], report["will_stay"]
+        reasons = ", ".join(f"{s['count']} {s['reason']}" for s in report["skipped"][:6])
+        text = (f"Scanned {report['folder']}: {n + stay} item(s). {n} would be organized ({size(report['bytes'])}); "
+                f"{stay} would stay as they are" + (f" ({reasons})." if reasons else "."))
+        if report["too_new"]:
+            text += f" Tick 'Include files from the last 30 seconds' to include the {report['too_new']} newest."
+        if n == 0 and stay == 0:
+            text = f"Scanned {report['folder']}: nothing found."
+        self.scan_summary.set(text)
+        tree = self.scan_tree
+        tree.delete(*tree.get_children())
+        shown = 0
+        for gi, group in enumerate(report["groups"]):
+            top = f"g{gi}"
+            tree.insert("", "end", iid=top, text=group["name"], values=(group["count"], size(group["bytes"]), ""))
+            for k, item in enumerate(group["items"][:200]):
+                if shown >= MAX_ROWS:
+                    break
+                shown += 1
+                tree.insert(top, "end", iid=f"{top}i{k}", text=item["name"],
+                            values=("", size(item["size"]) if item["size"] is not None else "folder", "-> " + item["to"]))
+            if group["count"] > 200:
+                tree.insert(top, "end", iid=f"{top}more", text=f"... and {group['count'] - 200} more", values=("", "", ""))
+        if report["skipped"]:
+            tree.insert("", "end", iid="skip", text="Not touched", values=(stay, "", ""))
+            for si, item in enumerate(report["skipped"]):
+                node = f"skip{si}"
+                tree.insert("skip", "end", iid=node, text=item["reason"], values=(item["count"], "", ""))
+                for k, name in enumerate(item["names"][:100]):
+                    tree.insert(node, "end", iid=f"{node}n{k}", text=name, values=("", "", ""))
+        self.fill(self.plan_tree, [(p["name"], p.get("rel", p["dest"]), p["rule"]) for p in report["plan"][:MAX_ROWS]])
+        self.plan_note.set(f"{n} file(s) would be moved. Nothing has been changed yet." if n else
+                           "Nothing to organize right now (files may be too new, ignored, or already in place).")
+        self.results.select(self.overview_frame)
+        self.status.set("Scan ready.")
 
     def _preview_done(self, result, error, forced=False):
+        """The simple flat list (used by the older Preview flow and kept for compatibility)."""
         if error:
-            return self._maybe_force(error, lambda: self.preview_clicked(force=True), forced)
-        self.fill(self.plan_tree, [(p["name"], p["dest"], p["rule"]) for p in result["plan"][:MAX_ROWS]])
+            return self._maybe_force(error, lambda: self.scan_clicked(force=True), forced)
+        self.fill(self.plan_tree, [(p["name"], p.get("rel", p["dest"]), p["rule"]) for p in result["plan"][:MAX_ROWS]])
         n = len(result["plan"])
         more = f" (the list shows the first {MAX_ROWS})" if n > MAX_ROWS else ""
         self.plan_note.set(f"{n} file(s) would be moved{more}. Nothing has been changed yet." if n else
@@ -530,7 +636,7 @@ class App:
             if error:
                 return self._maybe_force(error, lambda: self.organize_clicked(force=True), force)
             n = len(result["plan"])
-            self.fill(self.plan_tree, [(p["name"], p["dest"], p["rule"]) for p in result["plan"][:MAX_ROWS]])
+            self.fill(self.plan_tree, [(p["name"], p.get("rel", p["dest"]), p["rule"]) for p in result["plan"][:MAX_ROWS]])
             if not n:
                 self.plan_note.set("Nothing to organize right now.")
                 self.status.set("Nothing to do.")

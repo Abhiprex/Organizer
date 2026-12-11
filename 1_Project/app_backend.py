@@ -1,5 +1,5 @@
 """
-Organizer 2.9 - app_backend.py: everything the desktop app does, without any windows.
+Organizer 3.0.1 - app_backend.py: everything the desktop app does, without any windows.
 
 The window (organizer_app.py) only shows and collects things; the work happens here, so it can be tested
 without a screen. Each Windows user gets a private data folder (settings + undo history), so several people
@@ -507,8 +507,56 @@ class Backend:
         for line in cap.lines:
             m = PLAN_LINE.match(line)
             if m and not line.startswith(("summary", "done", "tip")):
-                result["plan"].append({"name": m.group(1), "dest": m.group(2), "rule": m.group(3)})
+                try:
+                    rel = os.path.relpath(m.group(2), base)
+                except ValueError:
+                    rel = m.group(2)
+                result["plan"].append({"name": m.group(1), "dest": m.group(2), "rule": m.group(3),
+                                       "rel": m.group(2) if rel.startswith("..") else rel})
         return result
+
+    def scan(self, folder, include_new=False, recursive=None, force=False):
+        """Look at a folder and report what Organizer WOULD do - grouped, with sizes and the reasons things
+        are left alone. Nothing is moved."""
+        result = self.run(folder, dry_run=True, include_new=include_new, recursive=recursive, force=force)
+        base = Path(result["folder"])
+        stats = result["stats"]
+        groups, total_bytes = {}, 0
+        for entry in stats.get("plan", []):
+            src, dest = Path(entry["src"]), Path(entry["dest"])
+            try:
+                rel = dest.relative_to(base)
+            except ValueError:
+                rel = dest
+            top = rel.parts[0] if rel.parts else "."
+            size = entry.get("size")
+            total_bytes += size or 0
+            try:
+                came_from = src.parent.relative_to(base)
+            except ValueError:
+                came_from = src.parent
+            group = groups.setdefault(top, {"name": top, "count": 0, "bytes": 0, "items": []})
+            group["count"] += 1
+            group["bytes"] += size or 0
+            group["items"].append({"name": src.name + ("/" if entry.get("kind") == "folder" else ""),
+                                   "to": str(rel.parent).replace("\\", "/"), "rule": entry.get("rule", ""),
+                                   "size": size, "from": str(came_from).replace("\\", "/")})
+        by_reason = {}
+        for name, reason in stats.get("skipped_detail", []):
+            by_reason.setdefault(reason, []).append(name)
+        counts = stats.get("skip_counts", {})
+        skipped = [{"reason": reason, "count": counts.get(reason, len(names)), "names": names[:200]}
+                   for reason, names in by_reason.items()]
+        for reason, count in counts.items():                         # reasons beyond the detail cap still count
+            if reason not in by_reason:
+                skipped.append({"reason": reason, "count": count, "names": []})
+        skipped.sort(key=lambda s: -s["count"])
+        will_move = len(stats.get("plan", []))
+        return {"folder": str(base), "status": result["status"], "will_move": will_move,
+                "will_stay": int(stats.get("skipped", 0)), "bytes": total_bytes,
+                "groups": sorted(groups.values(), key=lambda g: (-g["count"], g["name"])),
+                "skipped": skipped, "plan": result["plan"], "lines": result["lines"],
+                "too_new": sum(s["count"] for s in skipped if s["reason"].startswith("too new"))}
 
     def request_stop(self):
         """Ask the running organize to stop after the current file (what was moved can still be undone)."""
@@ -668,6 +716,29 @@ class Backend:
                      encoding="utf-8")
 
     # ------------------------------------------------------------------ home screen
+    def _moved_this_week(self):
+        """Files moved in the last 7 days and still moved: counted from the undo history, so an undone run
+        no longer counts."""
+        self._use()
+        folder, total, cutoff = organizer.history_dir(), 0, time.time() - 7 * 86400
+        if folder is None:
+            return 0
+        for path in folder.glob("*.jsonl"):
+            if path.name == "runs.jsonl":
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                try:
+                    entry = json.loads(line)
+                    if datetime.fromisoformat(str(entry.get("time", ""))).timestamp() >= cutoff:
+                        total += 1
+                except (ValueError, TypeError, AttributeError):
+                    continue
+        return total
+
     def home_summary(self):
         """Everything the Home screen shows at a glance."""
         try:
@@ -675,14 +746,7 @@ class Backend:
         except BackendError:
             watched, preset = [], ("(settings need attention)", False)
         runs = self.recent_runs(300)
-        week_ago = time.time() - 7 * 86400
-        moved_week = 0
-        for entry in runs:
-            try:
-                if datetime.fromisoformat(str(entry.get("time", ""))).timestamp() >= week_ago:
-                    moved_week += int(entry.get("moved") or 0)
-            except (ValueError, TypeError):
-                continue
+        moved_week = self._moved_this_week()
         status = self.setup_status()
         return {"watched": len(watched), "preset": preset[0], "customized": preset[1], "last": runs[0] if runs else None,
                 "moved_week": moved_week, "paused": self.pause_status(), "task": status["task"],

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Organizer 2.9 - repair tool  (double-click repair.bat)
+Organizer 3.0.1 - repair tool  (double-click repair.bat)
 
 Looks for everything that commonly goes wrong and fixes what it safely can. Whatever it
 changes is backed up first (history\\backups), and it never touches your organized files.
@@ -756,7 +756,7 @@ def cmd_report():
 # Menu and command line
 # --------------------------------------------------------------------------- #
 def menu():
-    print("=== Organizer 2.9 - repair ===")
+    print("=== Organizer 3.0.1 - repair ===")
     while True:
         print("""
  1) Check and repair everything (recommended)

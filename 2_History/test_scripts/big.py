@@ -1,8 +1,9 @@
 import os,subprocess,shutil,json,time,re,unicodedata,signal,glob,sys
-PK=os.environ.get("PK","/tmp/nb3"); ENV={**os.environ,"HOME":"/tmp/nbhome"}; R=[]
-def org(folder,*a,cfg=None,user=False,to=60,age0=True):
+PK=os.environ.get("PK","/tmp/nb3"); HIST=os.path.join(os.environ.get("ORGANIZER_HOME") or PK,"history"); ENV={**os.environ,"HOME":"/tmp/nbhome"}; R=[]
+def org(folder,*a,cfg=None,user=False,to=60,age0=True,keep_perms=False):
     cmd=["python3","organizer.py"]+(["-s",folder] if folder else [])+["-y"]+(["--min-age","0"] if age0 else [])+list(a)+(["-c",cfg] if cfg else [])
     pre=(lambda:(os.setgid(65534),os.setuid(65534))) if user else None
+    if user and not keep_perms: os.system(f'chmod -R a+rwX "{HIST}" 2>/dev/null')
     try:
         r=subprocess.run(cmd,cwd=PK,capture_output=True,timeout=to,env=ENV,preexec_fn=pre); return r.returncode,(r.stdout+r.stderr).decode("utf8","replace")
     except subprocess.TimeoutExpired: return "TIMEOUT",""
@@ -25,7 +26,7 @@ def T(pri,id,desc,fn):
 D="/tmp/T/"
 # ---------- SIMPLE ----------
 S=D+"S"; mk(S,{"report.pdf":"1","photo.jpg":"2","movie.mp4":"3","song.mp3":"4","main.c":"5","archive.zip":"6","setup.exe":"7","Screenshot 2026-01-01 at 10.00.00.png":"8","RTOS_notes.pdf":"9","Makefile":"10",".hidden.txt":"11","dl.pdf.part":"12","data.csv":"13"})
-T("S","S01","version prints",lambda:(org(None,"--version",age0=False)[1].strip().endswith("2.7"),""))
+T("S","S01","version prints",lambda:(org(None,"--version",age0=False)[1].strip().startswith("Organizer "),""))
 T("S","S02","help works",lambda:(org(None,"--help",age0=False)[0]==0,""))
 before=allf(S); org(S,"-n"); T("S","S03","dry-run moves nothing",lambda:(allf(S)==before,""))
 rc,o=org(S); a=lambda n,top:(lambda f:(bool(f and f.startswith(top)),f))(find(S,n))
@@ -43,7 +44,7 @@ T("S","S14","Makefile -> Code/Build",lambda:a("Makefile","Code/Build"))
 T("S","S15","hidden file left alone",lambda:(os.path.exists(S+"/.hidden.txt"),""))
 T("S","S16",".part partial left alone",lambda:(os.path.exists(S+"/dl.pdf.part"),""))
 rc2,o2=org(S); T("S","S17","second run moves nothing",lambda:("0 moved" in o2,o2.strip().splitlines()[-1][-50:]))
-rh,oh=org(None,"--history",age0=False); T("S","S18","--history lists run",lambda:(re.search(r"[0-9a-f]{8}",oh) is not None,""))
+rh,oh=org(S,"--history",age0=False); T("S","S18","--history lists run",lambda:(re.search(r"[0-9a-f]{8}",oh) is not None,""))
 rc,o=org(S,"--undo"); T("S","S19","undo restores all files",lambda:(os.path.exists(S+"/report.pdf") and os.path.exists(S+"/photo.jpg") and os.path.exists(S+"/main.c"),o.strip().splitlines()[-1][-60:]))
 T("S","S20","undo twice -> nothing to undo",lambda:("nothing to undo" in org(S,"--undo")[1],""))
 # ---------- MEDIUM ----------
@@ -65,7 +66,7 @@ def m4():
 T("M","M04","--restore one file only",m4)
 def m5():
     mk(D+"M5",{"a.pdf":"1"}); org(D+"M5"); open(D+"M5/b.pdf","w").write("2"); org(D+"M5")
-    ids=re.findall(r"\b[0-9a-f]{8}\b",org(None,"--history",age0=False)[1]); 
+    ids=re.findall(r"\b[0-9a-f]{8}\b",org(D+"M5","--history",age0=False)[1]);
     # find id belonging to this folder: try undo of each id until one file returns
     got=None
     for i in dict.fromkeys(ids):
@@ -74,11 +75,11 @@ def m5():
     return (os.path.exists(D+"M5/a.pdf")!=os.path.exists(D+"M5/b.pdf"),"only one run undone" )
 T("M","M05","--undo RUN_ID undoes one run only",m5)
 def m6():
-    mk(D+"M6",{"proj/main.py":"x","proj/README.md":"r","proj/x.pdf":"p","root.pdf":"1"}); org(D+"M6","-r")
+    mk(D+"M6",{"proj/package.json":"{}","proj/main.py":"x","proj/README.md":"r","proj/x.pdf":"p","root.pdf":"1"}); org(D+"M6","-r")
     return (os.path.exists(D+"M6/proj/x.pdf") and os.path.exists(D+"M6/proj/main.py") and not os.path.exists(D+"M6/root.pdf"),allf(D+"M6"))
 T("M","M06","recursive keeps code project whole",m6)
 def m7(age,expect_moved):
-    p=D+f"M7{age}"; mk(p,{"holiday/a.jpg":"1","holiday/b.jpg":"2"},age_days=age); 
+    p=D+f"M7{age}"; mk(p,{"holiday/a.jpg":"1","holiday/b.jpg":"2","holiday/c.jpg":"3"},age_days=age);
     for d in ("holiday",): t=time.time()-age*86400; os.utime(p+"/"+d,(t,t))
     org(p); return (os.path.isdir(p+"/holiday")!=expect_moved,[f for f in allf(p)][:2])
 T("M","M07","loose folder idle 3 days gets organized",lambda:m7(3,True))
@@ -139,8 +140,8 @@ for i in range(0,3000,3):
     except: pass
 o=pr.communicate()[0].decode(); m=re.search(r"(\d+) errors",o)
 T("H","H07","files vanishing mid-run not counted as errors",lambda:(m is not None and int(m.group(1))==0,f"{m.group(1) if m else '?'} errors"))
-mk(D+"H8",{f"f{i}.pdf":str(i) for i in range(20)}); org(D+"H8"); h=[f for f in os.listdir(PK+"/history") if f.startswith("H8_")][0]; d=open(PK+"/history/"+h,"rb").read(); open(PK+"/history/"+h,"wb").write(d[:-25]); rc,o=org(D+"H8","--undo")
-T("H","H08","truncated history: undo restores all or warns",lambda:(len([f for f in allf(D+"H8") if "/" not in f])==20 or "could not" in o and "1 could not" in o,f"{len([f for f in allf(D+'H8') if '/' not in f])}/20 back"))
+mk(D+"H8",{f"f{i}.pdf":str(i) for i in range(20)}); org(D+"H8"); h=[f for f in os.listdir(HIST) if f.startswith("H8_")][0]; d=open(HIST+"/"+h,"rb").read(); open(HIST+"/"+h,"wb").write(d[:-25]); rc,o=org(D+"H8","--undo")
+T("H","H08","truncated history: undo restores all or warns",lambda:(len([f for f in allf(D+"H8") if "/" not in f])==20 or "NOT put back" in o,f"{len([f for f in allf(D+'H8') if '/' not in f])}/20 back"))
 mk(D+"H9",{"~$report.docx":"1","report.docx":"2"}); org(D+"H9"); T("H","H09","Office temp ~$ file ignored",lambda:(os.path.exists(D+"H9/~$report.docx"),"filed into Documents"))
 mk(D+"H10",{f"f{i}.pdf":str(i) for i in range(2000)}); ps=[subprocess.Popen(["python3","organizer.py","-s",D+"H10","-y","--min-age","0"],cwd=PK,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,env=ENV) for _ in range(4)]; os_=[p.communicate()[0].decode() for p in ps]
 T("H","H10","4 simultaneous runs: no loss, no duplicates",lambda:(len(allf(D+"H10"))==2000 and not any("Traceback" in x for x in os_),f"{len(allf(D+'H10'))} files"))

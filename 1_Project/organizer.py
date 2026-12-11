@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Organizer 2.9 (organizer.py) - a configurable, cross-platform folder organizer (stdlib only).
+Organizer 3.0.1 (organizer.py) - a configurable, cross-platform folder organizer (stdlib only).
 
 Features
   * Rule-based sorting: extension, filename glob, regex, file size
@@ -73,7 +73,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-__version__ = "2.9"
+__version__ = "3.0.1"
 
 HISTORY_FILE = ".organizer_history.jsonl"   # legacy location (inside the organized folder)
 SCRIPT_DIR = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
@@ -156,6 +156,9 @@ DEFAULT_CONFIG = {
     },
     "on_conflict": "rename",         # rename | skip | overwrite
     "dedupe_identical": True,        # identical files go to duplicates_folder
+    "category_folders": True,        # False: no Images / Videos / ... parent folder, only the sub-folders (e.g. year / month) inside the folder itself
+    "use_photo_dates": False,        # year / month folders use the date the photo was TAKEN (Google .json, EXIF) instead of the file date
+    "move_sidecars": False,          # a Google Takeout .json file travels with its photo
     "duplicates_folder": "_Duplicates",
     "other_folder": "Other",         # set to null to leave unmatched files alone
     # Files whose type has no rule get a folder named after the type: Other/DAT, Other/XYZ ...
@@ -513,17 +516,235 @@ def topic_parts(cfg, path):
     return [default] if default else []
 
 
+MEDIA_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".tif", ".tiff", ".bmp", ".mp4", ".mov",
+                    ".m4v", ".avi", ".mkv", ".3gp", ".mpg", ".mpeg", ".cr2", ".nef", ".arw", ".dng", ".raw"}
+_VIDEO_DATE_EXTENSIONS = {".mp4", ".mov", ".m4v", ".3gp"}
+_EDITED_SUFFIXES = ("-edited", "-bearbeitet", "-modifie", "-modificato", "-editado", "-bewerkt")
+_DATE_SOURCES = Counter()      # how many photo dates came from where (shown by the Scan screen)
+_DATE_CACHE = {}               # path -> (datetime, where it came from), for one organizing pass
+_SIDECAR_LISTING = {}          # folder -> {lower-case name: real name} of its .json files
+_SIDECAR_DATES = {}            # .json path -> datetime or None
+
+
+def reset_photo_caches():
+    _DATE_SOURCES.clear()
+    _DATE_CACHE.clear()
+    _SIDECAR_LISTING.clear()
+    _SIDECAR_DATES.clear()
+
+
+def _plausible(when):
+    return when is not None and 1990 <= when.year <= datetime.now().year + 1
+
+
+def _json_names(folder):
+    key = str(folder)
+    if key not in _SIDECAR_LISTING:
+        try:
+            _SIDECAR_LISTING[key] = {n.lower(): n for n in os.listdir(folder) if n.lower().endswith(".json")}
+        except OSError:
+            _SIDECAR_LISTING[key] = {}
+    return _SIDECAR_LISTING[key]
+
+
+def find_sidecar(path, _depth=0):
+    """The Google Takeout .json file that belongs to a photo, or None. Handles IMG.jpg.json, the newer
+    IMG.jpg.supplemental-metadata.json (also when Google shortens it), IMG(1).jpg -> IMG.jpg(1).json and the
+    -edited copies, which share the original's .json."""
+    names = _json_names(path.parent)
+    if not names or _depth > 1:
+        return None
+    low = path.name.lower()
+    tries = [low + ".json", low + ".supplemental-metadata.json"]
+    m = re.match(r"^(.*)\((\d+)\)(\.[^.]*)$", path.name)
+    if m:
+        base = f"{m.group(1)}{m.group(3)}".lower()
+        tries += [f"{base}({m.group(2)}).json", f"{base}.supplemental-metadata({m.group(2)}).json"]
+    for wanted in tries:
+        if wanted in names:
+            return path.parent / names[wanted]
+    full = low + ".supplemental-metadata"
+    for key, real in names.items():
+        stem = key[:-5]
+        if stem.startswith(low + ".") and full.startswith(stem):
+            return path.parent / real
+    stem_low = path.stem.lower()
+    for suffix in _EDITED_SUFFIXES:
+        if stem_low.endswith(suffix) and len(stem_low) > len(suffix):
+            return find_sidecar(path.with_name(path.stem[:-len(suffix)] + path.suffix), _depth + 1)
+    return None
+
+
+def _read_sidecar_date(json_path):
+    key = str(json_path)
+    if key in _SIDECAR_DATES:
+        return _SIDECAR_DATES[key]
+    when = None
+    try:
+        with open(json_path, "rb") as fh:
+            data = json.loads(fh.read(200000).decode("utf-8", "replace"))
+        for field in ("photoTakenTime", "creationTime"):
+            stamp = data.get(field, {}).get("timestamp")
+            if stamp not in (None, ""):
+                when = datetime.fromtimestamp(int(float(stamp)))
+                break
+    except (OSError, ValueError, AttributeError, TypeError, OverflowError):
+        when = None
+    when = when if _plausible(when) else None
+    _SIDECAR_DATES[key] = when
+    return when
+
+
+def _tiff_date(tiff):
+    """DateTimeOriginal (or the nearest date) from the TIFF block inside a JPEG's EXIF data."""
+    if len(tiff) < 8 or tiff[:2] not in (b"II", b"MM"):
+        return None
+    order = "little" if tiff[:2] == b"II" else "big"
+
+    def u16(offset):
+        return int.from_bytes(tiff[offset:offset + 2], order) if 0 <= offset and offset + 2 <= len(tiff) else None
+
+    def u32(offset):
+        return int.from_bytes(tiff[offset:offset + 4], order) if 0 <= offset and offset + 4 <= len(tiff) else None
+
+    def table(ifd):
+        count, found = (u16(ifd) if ifd is not None else None), {}
+        if count is None or count > 500:
+            return found
+        for i in range(count):
+            entry = ifd + 2 + 12 * i
+            if entry + 12 > len(tiff):
+                break
+            found[u16(entry)] = (u16(entry + 2), u32(entry + 4), entry + 8)
+        return found
+
+    def text(entry):
+        kind, count, slot = entry
+        if kind != 2 or count is None or not 19 <= count <= 64:
+            return None
+        offset = u32(slot) if count > 4 else slot
+        if offset is None or offset + count > len(tiff):
+            return None
+        return tiff[offset:offset + count].split(b"\0")[0].decode("ascii", "ignore")
+
+    ifd0 = table(u32(4))
+    sub = table(u32(ifd0[0x8769][2])) if 0x8769 in ifd0 else {}
+    for found, tag in ((sub, 0x9003), (sub, 0x9004), (ifd0, 0x0132)):
+        if tag in found:
+            raw = text(found[tag])
+            try:
+                when = datetime.strptime((raw or "")[:19], "%Y:%m:%d %H:%M:%S")
+            except ValueError:
+                continue
+            if _plausible(when):
+                return when
+    return None
+
+
+def _exif_date(path):
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(262144)
+    except OSError:
+        return None
+    if head[:2] != b"\xff\xd8":
+        return None
+    pos = 2
+    while pos + 4 <= len(head) and head[pos] == 0xFF:
+        marker = head[pos + 1]
+        if marker == 0xD8 or 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            pos += 2
+            continue
+        if marker in (0xD9, 0xDA):
+            break
+        length = int.from_bytes(head[pos + 2:pos + 4], "big")
+        if length < 2:
+            break
+        if marker == 0xE1 and head[pos + 4:pos + 10] == b"Exif\0\0":
+            return _tiff_date(head[pos + 10:pos + 2 + length])
+        pos += 2 + length
+    return None
+
+
+def _video_date(path):
+    """Creation time from the movie header (mvhd) of an mp4 / mov file."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            chunks = [fh.read(262144)]
+            if size > 262144:
+                fh.seek(max(262144, size - 2097152))
+                chunks.append(fh.read(2097152))
+    except OSError:
+        return None
+    for chunk in chunks:
+        i = chunk.find(b"mvhd")
+        if i < 0 or i + 24 > len(chunk):
+            continue
+        version = chunk[i + 4]
+        created = int.from_bytes(chunk[i + 8:i + 12], "big") if version == 0 else \
+            int.from_bytes(chunk[i + 8:i + 16], "big") if version == 1 else 0
+        try:
+            when = datetime.fromtimestamp(created - 2082844800) if created > 2082844800 else None
+        except (OverflowError, OSError, ValueError):
+            when = None
+        if _plausible(when):
+            return when
+    return None
+
+
+def _date_from_folders(path):
+    """A photo that already sits in a year/month folder (2019/2019-06 or just 2019) keeps that date when nothing
+    better is known - so running Organizer again never shuffles photos around."""
+    parent, grand = path.parent.name, path.parent.parent.name
+    m = re.fullmatch(r"(\d{4})-(\d{2})", parent)
+    if m and grand == m.group(1) and 1 <= int(m.group(2)) <= 12:
+        return datetime(int(m.group(1)), int(m.group(2)), 15) if 1990 <= int(m.group(1)) <= datetime.now().year + 1 else None
+    if re.fullmatch(r"\d{4}", parent) and 1990 <= int(parent) <= datetime.now().year + 1:
+        return datetime(int(parent), 6, 15)
+    return None
+
+
+def date_of(cfg, path):
+    """The date for year / month folders: the day a photo was TAKEN (Google .json, then EXIF / video header)
+    when use_photo_dates is on, otherwise (or when nothing is found) the file's modified date."""
+    key = str(path)
+    if key in _DATE_CACHE:
+        return _DATE_CACHE[key][0]
+    modified = datetime.fromtimestamp(path.stat().st_mtime)
+    when, where = modified, None
+    if cfg.get("use_photo_dates") and path.suffix.lower() in MEDIA_EXTENSIONS:
+        sidecar = find_sidecar(path)
+        found = _read_sidecar_date(sidecar) if sidecar else None
+        where = "Google .json" if found else None
+        if not found:
+            is_video = path.suffix.lower() in _VIDEO_DATE_EXTENSIONS
+            found = _video_date(path) if is_video else _exif_date(path)
+            where = ("video header" if is_video else "EXIF") if found else None
+        if found:
+            when = found
+        else:
+            where = "file date"
+            kept = _date_from_folders(path)
+            if kept is not None:                   # already in a 2019/2019-06 folder and nothing better is known: stay
+                when, where = kept, "its date folder"
+    _DATE_CACHE[key] = (when, where)
+    if where:
+        _DATE_SOURCES[where] += 1
+    return when
+
+
 def subfolder_parts(mode, path, size, cfg):
     """Return the folder name(s) a given sub-folder mode adds for this file."""
-    mtime = datetime.fromtimestamp(path.stat().st_mtime)
     if mode == "extension":
         return [path.suffix.lstrip(".").upper() or "No Extension"]
-    if mode == "year":
-        return [f"{mtime:%Y}"]
-    if mode == "month":
-        return [f"{mtime:%Y-%m}"]
-    if mode == "year-month":
-        return [f"{mtime:%Y}", f"{mtime:%Y-%m}"]
+    if mode in ("year", "month", "year-month"):
+        when = date_of(cfg, path)
+        if mode == "year":
+            return [f"{when:%Y}"]
+        if mode == "month":
+            return [f"{when:%Y-%m}"]
+        return [f"{when:%Y}", f"{when:%Y-%m}"]
     if mode == "first-letter":
         first = path.stem[:1].upper()
         return [first if first.isalpha() else "#"]
@@ -603,9 +824,12 @@ def _dest_allowed(base, dest, rule):
 
 def pick_destination(cfg, base, path, size, unknown_counts=None):
     """Return (final destination folder, label) or (None, None) to leave the file."""
+    no_category = cfg.get("category_folders") is False
     for rule in cfg["rules"]:
         if rule.get("enabled", True) is False or not rule_matches(rule, path, size):
             continue
+        if no_category:                                    # no Images / Videos parent: sub-folders go in the folder itself
+            return add_subfolders(base, rule.get("subfolders", cfg.get("subfolders", [])), path, size, cfg), rule["name"]
         dest = resolve_dest(base, rule["dest"])
         if not _dest_allowed(base, dest, rule):
             continue
@@ -620,6 +844,8 @@ def pick_destination(cfg, base, path, size, unknown_counts=None):
                 dest = dest / rule["sub_default"]
         modes = rule.get("subfolders", cfg.get("subfolders", []))
         return add_subfolders(dest, modes, path, size, cfg), label
+    if cfg.get("other_folder") and no_category:
+        return add_subfolders(base, cfg.get("subfolders", []), path, size, cfg), "Other"
     if cfg.get("other_folder"):
         dest = resolve_dest(base, cfg["other_folder"])
         kind = unknown_extension_folder(cfg, dest, path, unknown_counts)
@@ -1139,6 +1365,23 @@ _HISTORY_STOP = ("Stopped: the undo history cannot be saved (%s). Nothing more i
                  "data folder is writable.")
 
 
+def _move_sidecar(cfg, original, target, history, run_id, base, stats):
+    """A Google Takeout .json file travels with its photo (and is recorded for undo like any move)."""
+    if not cfg.get("move_sidecars") or original.suffix.lower() not in MEDIA_EXTENSIONS:
+        return
+    sidecar = find_sidecar(original)
+    if sidecar is None or not sidecar.exists():
+        return
+    new = unique_path(target.parent / sidecar.name)
+    history.append({"run": run_id, "src": str(sidecar), "dst": str(new), "time": datetime.now().isoformat(timespec="seconds")})
+    write_history_entries(base, history)                       # saved BEFORE the move (crash-proof)
+    try:
+        safe_move(sidecar, new)
+        stats["sidecars"] = stats.get("sidecars", 0) + 1
+    except OSError as exc:
+        log.warning("could not move %s with its photo: %s", sidecar.name, exc)
+
+
 def _permission_reason(exc):
     """Tell 'another program has it open' apart from 'you are not allowed to'."""
     code = getattr(exc, "winerror", None)
@@ -1175,12 +1418,25 @@ def _organize(cfg, base, dry_run, history):
     aborted = False
     history_failed = False
     stats = {"moved": 0, "skipped": 0, "duplicates": 0, "errors": 0, "duplicate_bytes": 0}
+    plan_detail, skipped_detail = [], []           # filled only in a dry run: what the Scan screen shows
+    reset_photo_caches()
+    sidecars_seen = set()
     skip_reasons = Counter()
     moved_by_folder = Counter()
     index = DupIndex()
 
     keep_whole = lambda folder: is_project_dir(folder, folders_cfg(cfg)["skip_if_contains"])
-    candidates = sorted(iter_files(base, cfg["recursive"], protected, cfg["ignore_hidden"], keep_whole))
+    # copy-looking names ("IMG (1).jpg", "IMG - copy.jpg") come last, so the ORIGINAL name is the copy that stays
+    candidates = sorted(iter_files(base, cfg["recursive"], protected, cfg["ignore_hidden"], keep_whole),
+                        key=lambda p: (bool(COPY_LOOKING.search(p.stem)), str(p)))
+    if cfg.get("move_sidecars"):                     # a Google .json belongs to its photo: it is never moved on its own
+        belongs_to_a_photo = set()
+        for candidate in candidates:
+            if candidate.suffix.lower() in MEDIA_EXTENSIONS:
+                side = find_sidecar(candidate)
+                if side is not None:
+                    belongs_to_a_photo.add(str(side))
+        candidates = [c for c in candidates if str(c) not in belongs_to_a_photo]
 
     # How many files of each unknown type are there? (decides whether a type gets its own folder)
     unknown_counts, activated = Counter(), set()
@@ -1213,6 +1469,8 @@ def _organize(cfg, base, dry_run, history):
                 log.debug("skip %s (%s)", path.name, reason)
                 skip_reasons[reason] += 1
                 stats["skipped"] += 1
+                if dry_run and len(skipped_detail) < 20000:
+                    skipped_detail.append((path.name, reason.split(",")[0]))
                 if reason.startswith("too new"):
                     log.info("waiting: %s (changed in the last %ds, still downloading?)",
                              path.name, cfg["min_age_seconds"])
@@ -1228,6 +1486,12 @@ def _organize(cfg, base, dry_run, history):
                 continue
             dest_dir = unblock_dir(base, dest_dir)
             target = dest_dir / path.name
+            if target == path:                               # already where it belongs (e.g. in its date folder)
+                skip_reasons["already in place"] += 1
+                stats["skipped"] += 1
+                if dry_run and len(skipped_detail) < 20000:
+                    skipped_detail.append((path.name, "already in place"))
+                continue
 
             twin = index.find(dest_dir, path, size) if cfg["dedupe_identical"] else None
             if twin is None and target.exists() and identical(path, target):
@@ -1264,12 +1528,19 @@ def _organize(cfg, base, dry_run, history):
                         safe_move(target, backup)
 
             log.info("%s%s -> %s  [%s]", "[dry-run] " if dry_run else "", path.name, target.parent, rule_name)
+            if dry_run and len(plan_detail) < 100000:
+                plan_detail.append({"src": str(path), "dest": str(target), "rule": rule_name, "size": size, "kind": "file"})
             if not dry_run:
                 history.append({"run": run_id, "src": str(path), "dst": str(target),
                                 "time": datetime.now().isoformat(timespec="seconds")})
                 write_history_entries(base, history)                  # saved BEFORE the move (crash-proof)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 safe_move(path, target)
+                _move_sidecar(cfg, path, target, history, run_id, base, stats)
+            elif cfg.get("move_sidecars") and path.suffix.lower() in MEDIA_EXTENSIONS:
+                side = find_sidecar(path)
+                if side is not None:
+                    sidecars_seen.add(str(side))
             if not rule_name.startswith("Duplicate of"):
                 moved_by_folder[rule_name.split("/")[0]] += 1
                 index.add(target.parent, target if not dry_run else path, size, known_hash_of=path)
@@ -1328,7 +1599,7 @@ def _organize(cfg, base, dry_run, history):
                 stats["errors"] += 1
 
     fcfg = folders_cfg(cfg)
-    if fcfg["enabled"] and not cfg["recursive"] and not aborted:
+    if fcfg["enabled"] and not cfg["recursive"] and not aborted and cfg.get("category_folders") is not False:
         for folder in iter_candidate_folders(cfg, fcfg, base, protected):
             try:
                 if history:
@@ -1339,9 +1610,13 @@ def _organize(cfg, base, dry_run, history):
                     if reason != "no folder rule":
                         skip_reasons[reason] += 1
                         stats["skipped"] += 1
+                        if dry_run and len(skipped_detail) < 20000:
+                            skipped_detail.append((folder.name + "/", reason.split(",")[0]))
                     continue
                 target = unique_path(dest_dir / folder.name)
                 log.info("%s%s/ -> %s  [%s]", "[dry-run] " if dry_run else "", folder.name, target.parent, label)
+                if dry_run and len(plan_detail) < 100000:
+                    plan_detail.append({"src": str(folder), "dest": str(target), "rule": label, "size": None, "kind": "folder"})
                 if not dry_run:
                     history.append({"run": run_id, "src": str(folder), "dst": str(target), "kind": "folder",
                                     "time": datetime.now().isoformat(timespec="seconds")})
@@ -1375,6 +1650,11 @@ def _organize(cfg, base, dry_run, history):
             aborted = True
             history_failed = True
     stats["aborted"] = aborted
+    stats["date_sources"] = dict(_DATE_SOURCES)
+    if dry_run:
+        stats["sidecars"] = len(sidecars_seen)
+        stats["plan"], stats["skipped_detail"] = plan_detail, skipped_detail
+        stats["skip_counts"] = dict(skip_reasons)
 
     if moved_by_folder:
         log.info("summary: %s", ", ".join(f"{n} {name}" for name, n in moved_by_folder.most_common()))

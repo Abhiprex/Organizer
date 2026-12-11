@@ -55,7 +55,7 @@ log=[]
 def install():
     tk=types.ModuleType("tkinter"); ttk=types.ModuleType("tkinter.ttk"); mb=types.ModuleType("tkinter.messagebox"); fd=types.ModuleType("tkinter.filedialog"); sd=types.ModuleType("tkinter.simpledialog")
     for n in ("StringVar","BooleanVar","IntVar"): setattr(tk,n,Var)
-    tk.Tk=Tk; tk.Toplevel=W; tk.Text=Text; tk.Listbox=Listbox; tk.END="end"
+    tk.Tk=Tk; tk.Toplevel=W; tk.Canvas=W; tk.Text=Text; tk.Listbox=Listbox; tk.END="end"
     for n in ("Frame","Label","Button","Entry","Checkbutton","Combobox","Progressbar","Scrollbar","LabelFrame"): setattr(ttk,n,W)
     ttk.Treeview=Tree; ttk.Notebook=Notebook; ttk.Style=Style
     for n in ("showinfo","showwarning","showerror"): setattr(mb,n,(lambda n: lambda *a,**k: log.append((n,a[1] if len(a)>1 else a)))(n))

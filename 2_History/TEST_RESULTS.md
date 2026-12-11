@@ -780,3 +780,24 @@ NOT proven (needs a real Windows PC and screen): the real window (the picture in
 | Random operations: 30 + 50 sequences | 0 failures |
 | App logic suite (184), batch 2 (153), batch 3 (301), kills + chaos, parallel / scale / live changes, first 60, fix checks - per-user layout and old layout | all pass |
 NOT proven (needs a real Windows PC and screen): the real window and the new Home / Setup and Repair screens, the tray icon, the real Task Scheduler and registry calls behind the new buttons (tested here with stand-ins), Organizer.vbs launching, the built .exe.
+
+
+---
+# VERSION 3.0 - SCAN (22 Nov 2026)
+First real run on Windows (your screenshots): the window works. Found and fixed: the Settings tab was cut off at the bottom (now scrolls, window taller), the drop-down next to Browse was empty on most tabs, the Home screen counted a run you had undone, long absolute paths in the list.
+## New automated tests: 13 (test_v30.py); whole suite 154 tests, run three times in a row, all pass
+- Scan: groups, counts, sizes and every skip reason with the file names (hidden, partial download, ignored, too new); moves nothing and records nothing; WHAT THE SCAN PROMISES IS WHAT A REAL RUN DOES (same files, same folders); newest files join the plan when ticked; loose folders appear as folders; sub-folders show where files came from; empty folder; unsafe folders refused like a run; 4,000 files with 300 hidden: quick and lists stay short; real runs carry no scan data.
+- Honest weekly count: 6 files moved -> 6; after undo -> 0.
+- Window: Settings and Setup scroll, other tabs do not; summary text with counts and the tip for the newest files; overview with groups, files and a Not touched section; all-files list with relative destinations; empty folder message; list caps; drop-down filled on every tab; 'organize anyway' after a refused project folder; the old Preview name still works.
+## Heavy testing of the finished 3.0
+| What | Result |
+|---|---|
+| Unit tests (154) three times in a row | all pass |
+| Scan versus real run on 120 random folders (random names, ages, sub-folders, hidden files, new files) | 0 differences |
+| 20,000 files scanned | 7.8 seconds |
+| Stop-button stress (12 cycles) | 0 problems |
+| Command-line random damage: seeds 30, 31 (1,420 runs) | 0 problems |
+| App on randomly broken settings: seeds 20-22 | 0 problems |
+| Random operations: 30 + 50 sequences; app logic suite (184) | all pass |
+| Batch 2 (153), batch 3 (301), kills + chaos, parallel / scale / live changes, first 60, fix checks - per-user layout and old layout | all pass |
+NOT proven (needs your PC): the new Scan screens (the older screens were seen in your screenshots and look right), the tray icon, the real Task Scheduler / registry calls behind Setup and Repair, building the .exe.

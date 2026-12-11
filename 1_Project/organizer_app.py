@@ -1,5 +1,5 @@
 """
-Organizer 2.9 - organizer_app.py: starts the desktop app (double-click app.bat).
+Organizer 3.0.1 - organizer_app.py: starts the desktop app (double-click app.bat).
 
   python organizer_app.py            open the window
   python organizer_app.py --tray     start hidden in the tray (when pystray + pillow are installed)
@@ -18,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-TITLE = "Organizer 2.9"
+TITLE = "Organizer 3.0.1"
 
 
 def message_box(text):

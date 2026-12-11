@@ -218,3 +218,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Organizer runtime data when running in portable mode from the source tree
+/1_Project/history/
+/1_Project/organizer_config.json.bak
+/1_Project/app_settings.json
+/1_Project/app.lock
+/1_Project/startup_error.txt
+/1_Project/portable.txt

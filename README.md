@@ -34,11 +34,13 @@ It supports:
 ## Quick start
 
 1. Unzip the project to a permanent location such as `D:\Organizer`.
-2. Open the folder and run `install.bat`.
+2. Open `1_Project` and run `install.bat`.
 3. Review the preview of how your Downloads folder would be organized.
 4. Choose whether to enable automatic sorting and right-click menu entries.
 
 No administrator rights are required.
+
+Run the command-line examples below from inside `1_Project`.
 
 ## Daily use
 
@@ -329,24 +331,21 @@ This removes the Organizer integration without deleting your files, rules, or hi
 
 ```text
 .
-├── organizer.py
-├── manage_folders.py
-├── repair.py
-├── setup_windows.py
-├── organizer_config.json
-├── install.bat
-├── uninstall.bat
-├── folders.bat
-├── doctor.bat
-├── repair.bat
-├── snooze.bat
-├── resume.bat
-├── space.bat
+├── 1_Project/
+│   ├── organizer.py
+│   ├── manage_folders.py
+│   ├── repair.py
+│   ├── setup_windows.py
+│   ├── organizer_config.json
+│   ├── install.bat
+│   ├── uninstall.bat
+│   └── presets/
+├── 2_History/
+├── 3_Possible_Updates/
 ├── README.md
-├── README.txt
+├── README_FIRST.txt
 ├── LICENSE
-├── TODO.txt
-└── history/
+└── .gitignore
 ```
 
 ## License

@@ -1,6 +1,13 @@
 # Organizer - possible updates
 
-## Done in 2.9: the full interface (Home, Setup and Repair, Stop + progress, no console window)
+## Done in 3.0: Scan (what WOULD be organized) + fixes from the first real Windows run
+
+## NEXT ideas
+- Untick groups or single files in the Scan overview and organize only the rest (selective organize)
+- Program and game protection (treat app / game folders as one unit; never touch Program Files, Windows, AppData) and scan of a whole drive, report only
+- Bat / exe bundles: keep a script together with the files it needs
+- Drag a folder onto the window, light / dark theme, a custom window icon, a one-file installer, run reports
+- Make the shipped default settings generic (the sample topics RTOS / IoT / ARM are the author's own)
 
 ## NEXT ideas (a whole new feature = 3.0)
 - Drag a folder onto the window (needs an extra package), light / dark theme, a rule wizard ("files from this website", "bigger than...")

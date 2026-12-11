@@ -1,4 +1,4 @@
-ORGANIZER 2.9 - START HERE
+ORGANIZER 3.0 - START HERE
 ==========================
 
 1_Project           all program files. Unzip the whole folder somewhere permanent (e.g. D:\Organizer),
